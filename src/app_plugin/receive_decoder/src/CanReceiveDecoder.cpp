@@ -9,6 +9,7 @@
 
 #include <glog/logging.h>
 #include "class_loader.hpp"
+#include "control_plane.hpp"
 #include "json.hpp"
 
 namespace
@@ -128,7 +129,11 @@ void CanReceiveDecoder::process(const app::Context &context)
     initialize_endpoint(context);
     if (!m_can.is_open() && !connect_can())
     {
-        m_output->publish(std::make_shared<const ECSData>(make_snapshot(std::chrono::steady_clock::now())));
+        const ECSData snapshot = make_snapshot(std::chrono::steady_clock::now());
+        ControlPlane::instance().publish_ecs(
+            static_cast<int>(snapshot.mode), snapshot.is_start, snapshot.is_ready,
+            snapshot.yaw, snapshot.pitch);
+        m_output->publish(std::make_shared<const ECSData>(snapshot));
         std::this_thread::sleep_for(m_reconnect_delay);
         return;
     }
@@ -138,7 +143,11 @@ void CanReceiveDecoder::process(const app::Context &context)
         const auto frame = m_can.receive(m_poll_timeout);
         const auto now = std::chrono::steady_clock::now();
         if (frame) decode(*frame, now);
-        m_output->publish(std::make_shared<const ECSData>(make_snapshot(now)));
+        const ECSData snapshot = make_snapshot(now);
+        ControlPlane::instance().publish_ecs(
+            static_cast<int>(snapshot.mode), snapshot.is_start, snapshot.is_ready,
+            snapshot.yaw, snapshot.pitch);
+        m_output->publish(std::make_shared<const ECSData>(snapshot));
     }
     catch (const std::exception &error)
     {

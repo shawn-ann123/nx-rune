@@ -25,9 +25,15 @@ private:
     std::optional<InputSubscriber> m_input;
     std::optional<OutputPublisher> m_output;
     transform_tools::TFTree m_tf_tree;
-    double m_x_offset_m = 0.0;
-    double m_y_offset_m = 0.0;
-    double m_z_offset_m = 0.0;
+    double m_x_offset_mm = 0.0;
+    double m_y_offset_mm = 0.0;
+    double m_z_offset_mm = 0.0;
+    double m_bias_x_mm = 0.0;
+    double m_bias_y_mm = 0.0;
+    double m_bias_z_mm = 0.0;
+    double m_bias_roll_degree = 0.0;
+    double m_bias_pitch_degree = 0.0;
+    double m_bias_yaw_degree = 0.0;
     Eigen::Matrix3d m_gimbal_from_camera = (Eigen::Matrix3d() <<
         0.0, 0.0, -1.0,
         1.0, 0.0, 0.0,

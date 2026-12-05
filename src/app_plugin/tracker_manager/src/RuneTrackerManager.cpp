@@ -33,9 +33,20 @@ void RuneTrackerManager::initialize_tf_tree()
 
     const cv::FileNode transform = J_TRACK.config_["transform"];
     const cv::FileNode gimbal_true = J_TRACK.config_["G_R_G_true"];
-    m_x_offset_m = static_cast<double>(transform["x_offset"]) / 1000.0;
-    m_y_offset_m = static_cast<double>(transform["y_offset"]) / 1000.0;
-    m_z_offset_m = static_cast<double>(transform["z_offset"]) / 1000.0;
+    const cv::FileNode extrinsic_bias = J_TRACK.config_["extrinsic_bias"];
+    // TFTree 的平移沿用原工程约定，以毫米保存；进入算法三维空间时统一乘 0.001。
+    m_x_offset_mm = static_cast<double>(transform["x_offset"]);
+    m_y_offset_mm = static_cast<double>(transform["y_offset"]);
+    m_z_offset_mm = static_cast<double>(transform["z_offset"]);
+    if (!extrinsic_bias.empty())
+    {
+        m_bias_x_mm = static_cast<double>(extrinsic_bias["x_offset"]);
+        m_bias_y_mm = static_cast<double>(extrinsic_bias["y_offset"]);
+        m_bias_z_mm = static_cast<double>(extrinsic_bias["z_offset"]);
+        m_bias_roll_degree = static_cast<double>(extrinsic_bias["roll_deg"]);
+        m_bias_pitch_degree = static_cast<double>(extrinsic_bias["pitch_deg"]);
+        m_bias_yaw_degree = static_cast<double>(extrinsic_bias["yaw_deg"]);
+    }
     const cv::FileNode rotation = transform["camera_to_gimbal_rotation"];
     if (!rotation.empty())
     {
@@ -49,12 +60,29 @@ void RuneTrackerManager::initialize_tf_tree()
     m_gimbal_true_y_degree = static_cast<double>(gimbal_true["Y_rotation_angle"]);
     m_gimbal_true_x_degree = static_cast<double>(gimbal_true["X_rotation_angle"]);
 
+    // 补偿只左乘在标定旋转上，不替代 camera_to_gimbal_rotation。
+    const Eigen::Matrix3d extrinsic_rotation_bias =
+        (Eigen::AngleAxisd(
+             transform_tools::Angle::from_degree(m_bias_yaw_degree).to_rad(),
+             Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(
+             transform_tools::Angle::from_degree(m_bias_pitch_degree).to_rad(),
+             Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(
+             transform_tools::Angle::from_degree(m_bias_roll_degree).to_rad(),
+             Eigen::Vector3d::UnitX()))
+            .matrix();
+    m_gimbal_from_camera = extrinsic_rotation_bias * m_gimbal_from_camera;
+
     // 车系与云台系使用同一套约定：x 前、y 左、z 上，两帧重合。
     m_tf_tree.add_TF(transform_tools::TF(), car_frame, ecs_world_frame);
 
     m_tf_tree.add_TF(transform_tools::TF(), ecs_world_frame, gimbal_frame);
     m_tf_tree.add_TF(
-        transform_tools::TF(Eigen::Vector3d(m_x_offset_m, m_y_offset_m, m_z_offset_m)),
+        transform_tools::TF(Eigen::Vector3d(
+            m_x_offset_mm + m_bias_x_mm,
+            m_y_offset_mm + m_bias_y_mm,
+            m_z_offset_mm + m_bias_z_mm)),
         gimbal_frame,
         camera_frame);
 
@@ -62,8 +90,10 @@ void RuneTrackerManager::initialize_tf_tree()
     m_tf_tree.add_TF(transform_tools::TF(), car_frame, unbiased_camera_frame);
     m_tf_initialized = true;
 
-    LOG(INFO) << "[TrackerManager] 26-style TFTree initialized; camera_offset_m=("
-              << m_x_offset_m << ", " << m_y_offset_m << ", " << m_z_offset_m << ')';
+    LOG(INFO) << "[TrackerManager] TFTree initialized; calibrated_camera_offset_mm=("
+              << m_x_offset_mm << ", " << m_y_offset_mm << ", " << m_z_offset_mm
+              << "), extrinsic_bias_mm=(" << m_bias_x_mm << ", " << m_bias_y_mm
+              << ", " << m_bias_z_mm << ")";
 }
 
 void RuneTrackerManager::update_tf_tree(const ECSData &ecs_data)

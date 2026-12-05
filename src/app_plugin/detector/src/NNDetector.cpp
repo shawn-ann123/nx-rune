@@ -2,6 +2,7 @@
 
 #include "class_loader.hpp"
 #include "img_viz.hpp"
+#include "control_plane.hpp"
 #include "json.hpp"
 
 #include <algorithm>
@@ -400,52 +401,32 @@ public:
     {
         if (!ImgViz::enabled() || source.empty())
             return;
-
-        static const std::array<cv::Scalar, kKeypointCount> colors{
-            cv::Scalar(0, 255, 0),
-            cv::Scalar(0, 255, 255),
-            cv::Scalar(255, 0, 0),
-            cv::Scalar(255, 0, 255),
-            cv::Scalar(0, 0, 255)};
-        static const std::array<const char *, kKeypointCount> keypoint_names{
-            "top", "left", "R", "right", "bottom"};
-
-        cv::Mat canvas = source.clone();
+        std::ostringstream overlay;
+        overlay << '[';
+        bool first = true;
+        double best_confidence = 0.0;
         for (const Detection &detection : detections)
         {
             if (map_class_for_mode(detection.class_id, mode) < 0)
                 continue;
-
+            if (!first) overlay << ',';
+            first = false;
+            best_confidence = std::max(best_confidence, static_cast<double>(detection.confidence));
+            overlay << "{\"class_id\":" << detection.class_id
+                    << ",\"label\":\"" << class_name(detection.class_id)
+                    << "\",\"confidence\":" << detection.confidence
+                    << ",\"quality\":" << detection.quality << ",\"points\":[";
             for (std::size_t index = 0; index < detection.keypoints.size(); ++index)
             {
-                const int radius = index == 2 ? 5 : 3;
-                cv::circle(canvas, detection.keypoints[index], radius, colors[index], cv::FILLED, cv::LINE_AA);
-                cv::circle(canvas, detection.keypoints[index], radius, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
-                cv::putText(canvas,
-                            keypoint_names[index],
-                            detection.keypoints[index] + cv::Point2f(6.0F, -6.0F),
-                            cv::FONT_HERSHEY_SIMPLEX,
-                            0.38,
-                            colors[index],
-                            1,
-                            cv::LINE_AA);
+                if (index) overlay << ',';
+                overlay << "{\"x\":" << detection.keypoints[index].x
+                        << ",\"y\":" << detection.keypoints[index].y << '}';
             }
-
-            std::ostringstream label;
-            label << class_name(detection.class_id) << " conf=" << std::fixed << std::setprecision(2)
-                  << detection.confidence << " q=" << detection.quality;
-            cv::putText(canvas,
-                        label.str(),
-                        detection.center + cv::Point2f(4.0F, -4.0F),
-                        cv::FONT_HERSHEY_SIMPLEX,
-                        0.45,
-                        cv::Scalar(255, 255, 255),
-                        1,
-                        cv::LINE_AA);
+            overlay << "]}";
         }
-
-        // ImgViz owns the process-wide HighGUI worker; this plugin never calls HighGUI.
-        ImgViz::enqueue_image_zero_copy("Rune/NNDetector", canvas);
+        overlay << ']';
+        ControlPlane::instance().publish_detection_overlay(overlay.str(), best_confidence);
+        // 调参台只显示二值化结果，流图像改由 PowerRuneProcessor 发布。
     }
 
 private:

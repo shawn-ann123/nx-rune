@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>哨兵自瞄调参台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand">哨兵自瞄调参台</div>
+      <div class="status-cluster" aria-label="运行状态">
+        <div class="status-item"><span>算法</span><strong id="algorithm-status">连接中</strong></div>
+        <div class="status-item"><span>CAN</span><strong id="can-status">等待</strong></div>
+        <div class="status-item"><span>相机</span><strong id="camera-fps">-- FPS</strong></div>
+        <div class="status-item"><span>延迟</span><strong id="latency">-- ms</strong></div>
+        <div class="status-item"><span>模式</span><strong id="mode-status">--</strong></div>
+      </div>
+      <div class="arm-area">
+        <div class="arm-copy"><span>自动开火</span><small>长按 2 秒武装 · 断连自动解除</small></div>
+        <button id="arm-button" class="arm-button" type="button" aria-pressed="false">
+          <span class="arm-progress"></span><span class="arm-dot"></span><strong>已解除</strong>
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="vision-column" aria-label="相机与遥测">
+        <div class="viewer-frame">
+          <img id="camera-stream" src="/stream" alt="自瞄相机实时画面">
+          <canvas id="overlay-canvas" aria-hidden="true"></canvas>
+          <div class="viewer-toolbar">
+            <button id="gimbal-control-button" class="gimbal-control-button enabled" type="button" aria-pressed="true" title="快捷键 G">
+              <span class="gimbal-control-dot"></span><strong>云台已接入</strong><kbd>G</kbd>
+            </button>
+            <label><input id="layer-keypoints" type="checkbox" checked>关键点</label>
+            <label><input id="layer-target" type="checkbox" checked>PnP 中心 · 云台系</label>
+            <label><input id="layer-prediction" type="checkbox" checked>弹道目标</label>
+          </div>
+          <div id="fire-chain" class="fire-chain" aria-label="开火链路">
+            <span data-stage="algorithm">算法请求</span><i></i>
+            <span data-stage="armed">网页武装</span><i></i>
+            <span data-stage="permit">下位机许可</span><i></i>
+            <span data-stage="final">最终请求</span>
+          </div>
+          <div id="viewer-empty" class="viewer-empty"><span class="spinner"></span>等待 MJPEG 画面</div>
+        </div>
+
+        <div class="telemetry-strip">
+          <div><span>当前 Yaw</span><strong id="current-yaw">--</strong></div>
+          <div><span>当前 Pitch</span><strong id="current-pitch">--</strong></div>
+          <div><span>目标 Yaw</span><strong id="target-yaw">--</strong></div>
+          <div><span>目标 Pitch</span><strong id="target-pitch">--</strong></div>
+          <div><span>识别置信度</span><strong id="confidence">--</strong></div>
+          <div><span>目标状态</span><strong id="target-state" class="accent">等待</strong></div>
+        </div>
+        <div class="fire-diagnostics" aria-label="开火诊断">
+          <div class="block-reason"><span>当前开火判定</span><strong id="fire-block-reason">等待遥测</strong></div>
+          <div><span>弹道求解状态</span><strong id="ballistic-status">--</strong></div>
+          <div><span>冷却剩余时间</span><strong id="cooldown-remaining">--</strong></div>
+          <div><span>目标数据年龄</span><strong id="target-data-age">--</strong></div>
+        </div>
+        <section class="trend-panel" aria-label="角度与开火趋势">
+          <div class="trend-head">
+            <span class="trend-title">实时曲线 · 最近 10 秒</span>
+            <div class="trend-legend">
+              <span class="item"><i class="swatch" style="background:#12d7df"></i>当前 Yaw/Pitch（已取反）</span>
+              <span class="item"><i class="swatch" style="background:#f2b632"></i>目标 Yaw/Pitch</span>
+              <span class="item"><i class="swatch" style="background:#57d58a"></i>算法开火请求</span>
+              <span class="item"><i class="swatch" style="background:#e6535a"></i>最终开火请求</span>
+            </div>
+          </div>
+          <canvas id="trend-canvas"></canvas>
+        </section>
+      </section>
+
+      <aside class="inspector" aria-label="参数设置">
+        <nav class="tabs" aria-label="参数分类">
+          <button type="button" class="active" data-tab="ballistic">弹道</button>
+          <button type="button" data-tab="angles">角度与限位</button>
+          <button type="button" data-tab="fire">开火决策</button>
+          <button type="button" data-tab="camera">相机</button>
+        </nav>
+        <div class="inspector-head">
+          <div><span id="control-indicator" class="control-indicator">申请控制中</span></div>
+          <button id="history-button" class="text-button" type="button">配置历史</button>
+        </div>
+        <div id="parameter-panel" class="parameter-panel" aria-live="polite">
+          <div class="panel-loading"><span class="spinner"></span>读取配置</div>
+        </div>
+        <div class="action-dock">
+          <label class="advanced-switch"><input id="advanced-unlock" type="checkbox"><span>高级确认</span><small>允许修改高风险项或超出常规范围</small></label>
+          <div id="dirty-state" class="dirty-state"><span class="dirty-dot"></span><span>没有未保存修改</span></div>
+          <div class="action-row">
+            <button id="discard-button" class="button secondary" type="button" disabled>放弃修改</button>
+            <button id="save-button" class="button primary" type="button" disabled>保存配置</button>
+          </div>
+          <div id="restart-panel" class="restart-panel" hidden>
+            <div><strong>配置已保存</strong><span>热重启后生效</span></div>
+            <button id="restart-button" class="button restart" type="button">热重启算法</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="connection-bar">
+      <div><span class="link-icon" aria-hidden="true">⌁</span>连接：<strong id="host-address">--</strong></div>
+      <div>MJPEG <strong id="mjpeg-status">连接中</strong></div>
+      <div class="footer-spacer"></div>
+      <div id="lease-status">只读</div>
+      <div id="clock">--:--:--</div>
+    </footer>
+  </div>
+
+  <dialog id="history-dialog" class="dialog">
+    <form method="dialog" class="dialog-shell">
+      <header><div><h2>配置历史</h2><p>恢复后仍需重启算法才能生效</p></div><button aria-label="关闭">×</button></header>
+      <div id="history-list" class="history-list"></div>
+    </form>
+  </dialog>
+  <div id="toast-region" class="toast-region" aria-live="assertive"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

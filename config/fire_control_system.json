@@ -1,5 +1,8 @@
 {
   "visualize": {
     "enabled": 1
+  },
+  "csv_log": {
+    "enabled": 1
   }
 }

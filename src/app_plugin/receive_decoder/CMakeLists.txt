@@ -15,4 +15,5 @@ target_link_libraries(${RECEIVE_DECODER_PLUGIN_TARGET} PUBLIC
     config_loader_lib
     google_logger_lib
     hardware_io_lib
+    img_viz_lib
 )

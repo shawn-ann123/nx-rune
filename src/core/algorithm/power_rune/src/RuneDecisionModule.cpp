@@ -1,4 +1,6 @@
 #include "RuneDecisionModule.hpp"
+#include "PnPVariable.hpp"
+#include "transform_tools/frame_id.h"
 #include "function.hpp"
 #include "json.hpp"
 #include "common/PowerRuneDiagnostics.hpp"
@@ -38,6 +40,60 @@ RuneDecisionModule::RuneDecisionModule()
     reset_cooldown();
 }
 
+void RuneDecisionModule::set_projection_context(const transform_tools::TFTree &tf_tree)
+{
+    std::lock_guard<std::mutex> lock(m_data_mutex);
+    m_projection_tf_tree = tf_tree;
+    m_projection_context_valid = true;
+}
+
+std::optional<cv::Point2f> RuneDecisionModule::project_car_point(const Eigen::Vector3d &point) const
+{
+    if (!m_active_projection_valid) return std::nullopt;
+    const transform_tools::TF car_from_camera =
+        m_active_projection_tf_tree.calculate_relative_TF(car_frame, camera_frame);
+    const Eigen::Matrix3d rotation = car_from_camera.get_rotation();
+    const Eigen::Vector3d camera_origin_m = car_from_camera.get_offset() * 0.001;
+    const Eigen::Vector3d point_camera = rotation.transpose() * (point - camera_origin_m);
+    if (!point_camera.allFinite() || point_camera.z() <= 1e-6) return std::nullopt;
+    std::vector<cv::Point3d> object{{point_camera.x(), point_camera.y(), point_camera.z()}};
+    std::vector<cv::Point2d> image;
+    cv::projectPoints(object, cv::Vec3d::all(0.0), cv::Vec3d::all(0.0), CAM, DIS, image);
+    if (image.empty() || !std::isfinite(image.front().x) || !std::isfinite(image.front().y))
+        return std::nullopt;
+    return cv::Point2f(static_cast<float>(image.front().x), static_cast<float>(image.front().y));
+}
+
+void RuneDecisionModule::set_current_pixel(const Eigen::Vector3d &point)
+{
+    if (const auto pixel = project_car_point(point))
+    {
+        m_send_data.has_current_pixel = 1;
+        m_send_data.current_x = pixel->x;
+        m_send_data.current_y = pixel->y;
+    }
+}
+
+void RuneDecisionModule::set_rune_center_pixel(const Eigen::Vector3d &point)
+{
+    if (const auto pixel = project_car_point(point))
+    {
+        m_send_data.has_rune_center_pixel = 1;
+        m_send_data.rune_center_x = pixel->x;
+        m_send_data.rune_center_y = pixel->y;
+    }
+}
+
+void RuneDecisionModule::set_predicted_pixel(const Eigen::Vector3d &point)
+{
+    if (const auto pixel = project_car_point(point))
+    {
+        m_send_data.has_predicted_pixel = 1;
+        m_send_data.predicted_x = pixel->x;
+        m_send_data.predicted_y = pixel->y;
+    }
+}
+
 void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_targets)
 {
     //防止出现异常情况
@@ -52,9 +108,9 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
     const bool is_big_rune = rune_target.is_big_rune;
     const auto &decision_config = J_POWER_RUNE.config_[decision_config_key(is_big_rune)];
 
-    LOG_FIRST_N(INFO, 1) << "[RuneDecision] POWER_RUNE_AIM_RUNE_CENTER="
-                         << static_cast<int>(J_POWER_RUNE.config_["debug"]["POWER_RUNE_AIM_RUNE_CENTER"])
-                         << " (1 = 只跟踪符心)";
+    LOG_FIRST_N(INFO, 1) << "[RuneDecision] aim_target_mode="
+                         << static_cast<int>(J_POWER_RUNE.config_["rune_ballistic_model"]["aim_target_mode"])
+                         << " (0 = 旋转叶片预测点, 1 = R 标旋转中心)";
 
     std::lock_guard<std::mutex> lock(m_data_mutex);
 
@@ -66,6 +122,8 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         m_rune_target = std::move(rune_target);
         m_is_valid = true;
         reset_cooldown();
+        //首次出现/超时后重捕：跟踪尚未稳定，按重捕稳定冷却等待再开火。
+        apply_reacquire_cooldown(is_big_rune);
         return;
     }
 
@@ -165,11 +223,29 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
 
 power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
 {
+    m_send_data.ballistic_status = static_cast<uint8_t>(power_rune::BallisticSolveStatus::NotRun);
+    m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::NoTarget);
+    m_send_data.target_data_age_s = 0.0F;
+    m_send_data.aim_target_mode = static_cast<uint8_t>(
+        static_cast<int>(J_POWER_RUNE.config_["rune_ballistic_model"]["aim_target_mode"]));
+    // 像素投影只对本轮新鲜解算有效，任何提前返回都不能沿用上一帧坐标。
+    m_send_data.has_current_pixel = 0;
+    m_send_data.has_rune_center_pixel = 0;
+    m_send_data.has_predicted_pixel = 0;
+
+    // 每次调用都推进发送时间，保证 dt 只覆盖本次调用间隔。
+    // 否则断流期间的时间会在恢复帧一次性累加，把重新捕获后的初始冷却直接扣完。
+    const foxglove::Time now = function::getNowTimestamp();
+    const double dt = function::timestampMinus(now, m_send_time) * 0.001;
+    m_send_time = now;
+
     // 配置文件中的云台偏置以角度保存，而火控输出统一使用弧度。
     // 放在此处可覆盖正常弹道和超时回符心两条输出路径。
     const auto send_data_with_angle_offset = [this]()
     {
         power_rune::RuneSendData send_data = m_send_data;
+        send_data.cooldown_remaining_s = static_cast<float>(
+            std::max(0.0, m_fire_enable_time_until.load()));
         send_data.yaw += Angle::from_degree(
             static_cast<double>(J_POWER_RUNE.config_["offset"]["yaw"])).to_rad();
         send_data.pitch += Angle::from_degree(
@@ -185,8 +261,9 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
     //进行严重超时判断
     {
         std::lock_guard<std::mutex> lock(m_data_mutex);
-        time_interval = function::timestampMinus(function::getNowTimestamp(), m_built_time) * 0.001;
-        if (time_interval > (double)decision_config["critical_timeout"])
+        time_interval = function::timestampMinus(now, m_built_time) * 0.001;
+        const bool critical_timeout = time_interval > (double)decision_config["critical_timeout"];
+        if (critical_timeout)
         {
             //严重超时，数据已经没有意义(后续符心归位算法允许数据超时，但是不能严重超时)
             m_is_valid = false;
@@ -199,25 +276,56 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
             m_send_data.mode = rune_mode(is_big_rune);
             m_send_data.is_find_buff = false;
             m_send_data.is_enable_fire = false;
-            m_send_time = function::getNowTimestamp();
+            m_send_data.fire_block_reason = static_cast<uint8_t>(
+                critical_timeout ? power_rune::FireBlockReason::CriticalTimeout
+                                 : (m_is_valid ? power_rune::FireBlockReason::ModeMismatch
+                                               : power_rune::FireBlockReason::NoTarget));
+            m_target_data_fresh = false;
             return send_data_with_angle_offset();
         }
 
         //运行到此处说明数据至少没有严重超时，进行快照
         rune_target = m_rune_target;
+        m_active_projection_tf_tree = m_projection_tf_tree;
+        m_active_projection_valid = m_projection_context_valid;
     }
 
+    m_send_data.has_current_pixel = 0;
+    m_send_data.has_rune_center_pixel = 0;
+    m_send_data.has_predicted_pixel = 0;
+    // 两个 PnP 三维中心始终独立重投影；不受当前弹道瞄准模式影响。
+    set_current_pixel(rune_target.armor_module_center);
+    set_rune_center_pixel(rune_target.rune_center);
 
-    double cap2now_interval = function::timestampMinus(function::getNowTimestamp(),rune_target.capture_timestamp)*0.001;
+
+    double cap2now_interval = function::timestampMinus(now,rune_target.capture_timestamp)*0.001;
+    m_send_data.target_data_age_s = static_cast<float>(std::max(0.0, cap2now_interval));
     if (cap2now_interval>(double)J_POWER_RUNE.config_["temp"]["data_life"])
     {
+        // 断流超过 data_life 后滤波器会重置，下一次新鲜角度出现需要重新等待初始冷却。
+        m_target_data_fresh = false;
         recover2rune_center(rune_target,is_big_rune,cap2now_interval);
+        if (m_send_data.ballistic_status != static_cast<uint8_t>(power_rune::BallisticSolveStatus::Failed))
+        {
+            const double stale_time = cap2now_interval - (double)J_POWER_RUNE.config_["temp"]["data_life"];
+            m_send_data.fire_block_reason = static_cast<uint8_t>(
+                stale_time > (double)J_POWER_RUNE.config_["temp"]["recover_time"]
+                    ? power_rune::FireBlockReason::TargetDataExpired
+                    : power_rune::FireBlockReason::TargetDataStale);
+        }
         //m_send_data.is_find_buff = false;
         //m_send_data.is_enable_fire = false;
         return send_data_with_angle_offset();
 
     }
-    
+
+    // 目标角度重新由无变有时，跟踪还没稳定，先等一个重捕稳定冷却再放行开火。
+    // 若断流前还有更长的冷却，则保留更长的那个。
+    if (!m_target_data_fresh)
+    {
+        m_target_data_fresh = true;
+        apply_reacquire_cooldown(is_big_rune);
+    }
 
     //如果到达了追踪器的寿命
     if (time_interval > (double)decision_config["max_life_time"])
@@ -226,6 +334,7 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
         //可能会抽搐，所以暂时禁用这个函数
         m_send_data.is_find_buff = false;
         m_send_data.is_enable_fire = false;
+        m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::TargetDataExpired);
         return send_data_with_angle_offset();
 
     }
@@ -244,7 +353,6 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
     如果认为不允许开火
         减少冷却，将连续开火时间归0
     */
-    double dt = function::timestampMinus(function::getNowTimestamp(), m_send_time) * 0.001;
     if (m_send_data.is_enable_fire)
     {
         //如果还在冷却期：禁止开火，只减少冷却
@@ -252,8 +360,23 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
         if (cooldown > 0.0)
         {
             cooldown -= dt;
-            m_fire_enable_time_until.store(std::max(0.0, cooldown));
-            m_send_data.is_enable_fire = false;
+            cooldown = std::max(0.0, cooldown);
+            m_fire_enable_time_until.store(cooldown);
+            if (cooldown > 0.0)
+            {
+                m_send_data.is_enable_fire = false;
+                m_send_data.fire_block_reason = static_cast<uint8_t>(
+                    m_fire_cooldown_kind.load() == 2
+                        ? power_rune::FireBlockReason::RequestWindowCooldown
+                        : power_rune::FireBlockReason::InitialCooldown);
+            }
+            else
+            {
+                // 本轮已经扣到 0，立即放行，避免遥测停在“0 ms 但仍冷却”并等待下一帧。
+                m_fire_cooldown_kind.store(0);
+                m_send_data.is_enable_fire = true;
+                m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::None);
+            }
         }
         else
         {
@@ -266,12 +389,15 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
             {
                 m_fire_remaining_time.store(0.0);
                 m_fire_enable_time_until.store((double)decision_config["fire_cooldown_time"]);
+                m_fire_cooldown_kind.store(2);
                 m_send_data.is_enable_fire = false;
+                m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::RequestWindowCooldown);
             }
             else//未超出连续开火上限：允许开火
             {
                 m_fire_remaining_time.store(fire_time);
                 m_send_data.is_enable_fire = true;
+                m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::None);
             }
         }
     }
@@ -285,13 +411,14 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
         if (cooldown > 0.0)
         {
             cooldown -= dt;
-            m_fire_enable_time_until.store(std::max(0.0, cooldown));
+            cooldown = std::max(0.0, cooldown);
+            m_fire_enable_time_until.store(cooldown);
+            if (cooldown == 0.0) m_fire_cooldown_kind.store(0);
         }
 
         m_send_data.is_enable_fire = false;
     }
 
-    m_send_time = function::getNowTimestamp();
     return send_data_with_angle_offset();
 }
 
@@ -321,18 +448,18 @@ const char *RuneDecisionModule::log_prefix(bool is_big_rune) const
     return is_big_rune ? "BigRuneDecisionModule" : "SmallRuneDecisionModule";
 }
 
-void RuneDecisionModule::solve_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool is_big_rune)
+void RuneDecisionModule::solve_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool is_big_rune, bool aim_rune_center_only)
 {
     if (is_big_rune)
     {
-        solve_big_rune_ballistic(rune_target, algorithmic_time);
+        solve_big_rune_ballistic(rune_target, algorithmic_time, aim_rune_center_only);
         return;
     }
 
-    solve_small_rune_ballistic(rune_target, algorithmic_time);
+    solve_small_rune_ballistic(rune_target, algorithmic_time, aim_rune_center_only);
 }
 
-void RuneDecisionModule::solve_small_rune_ballistic(const RuneTarget &rune_target, double algorithmic_time)
+void RuneDecisionModule::solve_small_rune_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool aim_rune_center_only)
 {
     //准备参数
     const auto &ballistic_config = J_POWER_RUNE.config_["rune_ballistic_model"];
@@ -341,14 +468,18 @@ void RuneDecisionModule::solve_small_rune_ballistic(const RuneTarget &rune_targe
     Eigen::Vector3d start_vector = rune_target.start_vector.normalized();//0相位方向
     Eigen::Vector3d rune_plane_normal = rune_target.rune_plane_world_normal;//转轴
     double rune_radius = ballistic_config["radius"];//半径
-    // 测试分支：半径置 0 后 Ceres 的命中点就是符心，不再带相位提前量，其余流程不变。
-    const bool aim_rune_center =
-        static_cast<int>(J_POWER_RUNE.config_["debug"]["POWER_RUNE_AIM_RUNE_CENTER"]) != 0;
+    // 半径置 0 后 Ceres 的命中点就是符心，不再带相位提前量，其余流程不变。
+    const bool aim_rune_center = aim_rune_center_only ||
+        static_cast<int>(ballistic_config["aim_target_mode"]) == 1;
     if (aim_rune_center)
         rune_radius = 0.0;
     double rune_w = rune_target.angular_velocity;//角速度
     double armor_phase = rune_target.phase;//初相位
     double gune_length = ballistic_config["gune_length"];//枪管长度
+    const Eigen::Vector3d barrel_offset{
+        static_cast<double>(ballistic_config["barrel_offset_x"]),
+        static_cast<double>(ballistic_config["barrel_offset_y"]),
+        static_cast<double>(ballistic_config["barrel_offset_z"])};
     double V_bullet = ballistic_config["bullet_flying_speed"];//弹丸的初速度
     double k_total_coefficient = (double)ballistic_config["drag_coefficient"] *
                                  (double)ballistic_config["air_density"] *
@@ -386,6 +517,7 @@ void RuneDecisionModule::solve_small_rune_ballistic(const RuneTarget &rune_targe
                 rune_w,
                 armor_phase,
                 gune_length,
+                barrel_offset,
                 V_bullet,
                 k_total_coefficient,
                 gravity,
@@ -413,6 +545,8 @@ void RuneDecisionModule::solve_small_rune_ballistic(const RuneTarget &rune_targe
         m_send_data.mode = rune_mode(false);
         m_send_data.is_find_buff = false;
         m_send_data.is_enable_fire = false;
+        m_send_data.ballistic_status = static_cast<uint8_t>(power_rune::BallisticSolveStatus::Failed);
+        m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::BallisticFailed);
         LOG(ERROR) << "[" << log_prefix(false) << "]弹道求解失败";
         return;
     }
@@ -421,11 +555,14 @@ void RuneDecisionModule::solve_small_rune_ballistic(const RuneTarget &rune_targe
     m_send_data.mode = rune_mode(false);
     m_send_data.is_find_buff = true;
     m_send_data.is_enable_fire = true;
+    m_send_data.ballistic_status = static_cast<uint8_t>(power_rune::BallisticSolveStatus::Solved);
+    m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::None);
     m_send_data.yaw = param[1];
 
     //计算弹道补偿
     double predict_phase = PRF::normalize_phase<PRF::rad>(armor_phase + rune_w * (algorithmic_time + delay_time + param[0]));
     Eigen::Vector3d predict_armor_center = calculate_armor_module_center(rune_center, start_vector, rune_plane_normal, rune_radius, predict_phase);
+    set_predicted_pixel(predict_armor_center);
     double compensate = compensate_pitch(predict_armor_center);
     double compensated_pitch = param[2] + compensate;
     (void)compensated_pitch;
@@ -449,6 +586,7 @@ void RuneDecisionModule::solve_small_rune_ballistic(const RuneTarget &rune_targe
                     rune_w,
                     armor_phase,
                     gune_length,
+                    barrel_offset,
                     V_bullet,
                     k_total_coefficient,
                     gravity,
@@ -520,7 +658,7 @@ void RuneDecisionModule::solve_small_rune_ballistic(const RuneTarget &rune_targe
     }
 }
 
-void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target, double algorithmic_time)
+void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool aim_rune_center_only)
 {
     //准备参数
     const auto &ballistic_config = J_POWER_RUNE.config_["rune_ballistic_model"];
@@ -529,8 +667,8 @@ void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target,
     const Eigen::Vector3d start_vector = rune_target.start_vector.normalized();
     const Eigen::Vector3d rune_plane_normal = rune_target.rune_plane_world_normal;
     double rune_radius = ballistic_config["radius"];
-    const bool aim_rune_center =
-        static_cast<int>(J_POWER_RUNE.config_["debug"]["POWER_RUNE_AIM_RUNE_CENTER"]) != 0;
+    const bool aim_rune_center = aim_rune_center_only ||
+        static_cast<int>(ballistic_config["aim_target_mode"]) == 1;
     if (aim_rune_center)
         rune_radius = 0.0;
     const auto &motion_model = rune_target.big_rune_motion_model;
@@ -538,6 +676,10 @@ void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target,
         function::timestampMinus(rune_target.capture_timestamp, motion_model.reference_timestamp) * 0.001;
 
     const double gune_length = ballistic_config["gune_length"];
+    const Eigen::Vector3d barrel_offset{
+        static_cast<double>(ballistic_config["barrel_offset_x"]),
+        static_cast<double>(ballistic_config["barrel_offset_y"]),
+        static_cast<double>(ballistic_config["barrel_offset_z"])};
     const double V_bullet = ballistic_config["bullet_flying_speed"];
     const double k_total_coefficient =
         (double)ballistic_config["drag_coefficient"] *
@@ -569,6 +711,7 @@ void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target,
                 motion_model,
                 capture_to_reference_time_s,
                 gune_length,
+                barrel_offset,
                 V_bullet,
                 k_total_coefficient,
                 gravity,
@@ -596,6 +739,8 @@ void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target,
         m_send_data.mode = rune_mode(true);
         m_send_data.is_find_buff = false;
         m_send_data.is_enable_fire = false;
+        m_send_data.ballistic_status = static_cast<uint8_t>(power_rune::BallisticSolveStatus::Failed);
+        m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::BallisticFailed);
         LOG(ERROR) << "[" << log_prefix(true) << "]弹道求解失败";
         return;
     }
@@ -604,6 +749,8 @@ void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target,
     m_send_data.mode = rune_mode(true);
     m_send_data.is_find_buff = true;
     m_send_data.is_enable_fire = true;
+    m_send_data.ballistic_status = static_cast<uint8_t>(power_rune::BallisticSolveStatus::Solved);
+    m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::None);
     m_send_data.yaw = param[1];
 
     const double t_predict_from_ref = capture_to_reference_time_s + algorithmic_time + delay_time + param[0];
@@ -616,6 +763,7 @@ void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target,
     const double predict_phase = PRF::normalize_phase<PRF::rad>(predict_phase_cont);
     const Eigen::Vector3d predict_armor_center =
         calculate_armor_module_center(rune_center, start_vector, rune_plane_normal, rune_radius, predict_phase);
+    set_predicted_pixel(predict_armor_center);
 
     const double compensate = compensate_pitch(predict_armor_center);
     (void)compensate;
@@ -639,6 +787,7 @@ void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target,
                     motion_model,
                     capture_to_reference_time_s,
                     gune_length,
+                    barrel_offset,
                     V_bullet,
                     k_total_coefficient,
                     gravity,
@@ -744,21 +893,25 @@ void RuneDecisionModule::recover2rune_center(const RuneTarget &rune_target, bool
         return;
     }
 
-    //计算弹道来求出yaw和pitch原始位置
+    //起点：当前瞄准模式下对（超时的）目标的弹道解
     solve_ballistic(rune_target,cap2now_interval,is_big_rune);
     if (!m_send_data.is_find_buff)
     {
         //说明弹道求解失败，那么应该直接返回
         return;
     }
-    
+    const power_rune::RuneSendData aim_send_data = m_send_data;
     double start_yaw = m_send_data.yaw;
     double start_pitch = m_send_data.pitch;
 
-    // 计算让枪口指向符心的yaw和pitch
-    double end_yaw = std::atan2(rune_target.rune_center.y(), rune_target.rune_center.x());
-    double d = std::sqrt(rune_target.rune_center.x() * rune_target.rune_center.x() + rune_target.rune_center.y() * rune_target.rune_center.y());
-    double end_pitch = std::atan2(rune_target.rune_center.z(), d);
+    //终点：对符心的弹道解。必须与正常射击走同一套重力/阻力补偿，
+    //不能直接用 atan2 的几何视线角，否则丢失目标时 pitch 会滑落一个超射量。
+    solve_ballistic(rune_target, cap2now_interval, is_big_rune, true);
+    const bool end_solved = m_send_data.is_find_buff;
+    const double end_yaw = end_solved ? m_send_data.yaw : start_yaw;
+    const double end_pitch = end_solved ? m_send_data.pitch : start_pitch;
+    //第二次求解只取终点角，像素/状态仍保留正常瞄准解的结果
+    m_send_data = aim_send_data;
 
     //计算当前应该到的yaw和pitch
     double recover_k = std::min(1.0,timeout/(double)J_POWER_RUNE.config_["temp"]["recover_time"]);//恢复系数
@@ -782,6 +935,25 @@ inline void RuneDecisionModule::reset_cooldown()
 
     //重置初始冷却，即重新观察到目标之后等待多久才会开火
     m_fire_enable_time_until.store((double)decision_config["fire_cooldown_time_init"]);
+    m_fire_cooldown_kind.store(1);
+}
+
+inline void RuneDecisionModule::apply_reacquire_cooldown(bool is_big_rune)
+{
+    const auto &decision_config = J_POWER_RUNE.config_[decision_config_key(is_big_rune)];
+    // 目标从无到有时跟踪需要重新稳定（大符尤其需要相位运动方程收敛），
+    // 该冷却独立于开火时序参数，避免为了连发节奏把它调小。
+    cv::FileNode reacquire_node = decision_config["fire_cooldown_time_reacquire"];
+    const double reacquire_cooldown = reacquire_node.empty()
+        ? (double)decision_config["fire_cooldown_time_init"]
+        : (double)reacquire_node;
+
+    m_fire_remaining_time.store(0.0);
+    if (m_fire_enable_time_until.load() < reacquire_cooldown)
+    {
+        m_fire_enable_time_until.store(reacquire_cooldown);
+        m_fire_cooldown_kind.store(1);
+    }
 }
 
 bool RuneDecisionModule::need_change_target()

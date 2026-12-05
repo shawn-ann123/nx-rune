@@ -1,18 +1,150 @@
 #include "PowerRuneProcessor.hpp"
+#include <array>
 #include <chrono>
+#include <cmath>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include "PnPVariable.hpp"
+#include "control_plane.hpp"
 #include "json.hpp"
 #include "common/PowerRuneDiagnostics.hpp"
 #include "img_viz.hpp"
 #include "common/power_rune_function.hpp"
 #include <glog/logging.h>
 
+namespace
+{
+// 将车系下的 PnP 中心换算到云台系，并按当前相机外参投影回像素。图像坐标缺省时只给三维值。
+std::string pnp_centers_json(const InactiveTargets &targets,
+                             const transform_tools::TFTree &tf_tree)
+{
+    if (targets.rune_pieces.empty())
+        return "[]";
+
+    const transform_tools::TF gimbal_from_car =
+        tf_tree.calculate_relative_TF(gimbal_frame, car_frame);
+    const transform_tools::TF camera_from_car =
+        tf_tree.calculate_relative_TF(camera_frame, car_frame);
+    const Eigen::Matrix3d gimbal_rotation = gimbal_from_car.get_rotation();
+    const Eigen::Vector3d gimbal_offset = gimbal_from_car.get_offset() * 0.001;
+    const Eigen::Matrix3d camera_rotation = camera_from_car.get_rotation();
+    const Eigen::Vector3d camera_offset = camera_from_car.get_offset() * 0.001;
+
+    std::ostringstream out;
+    out << '[';
+    bool first = true;
+    const auto append = [&](const std::string &label, const Eigen::Vector3d &car_point)
+    {
+        if (!car_point.allFinite()) return;
+        const Eigen::Vector3d gimbal_point = gimbal_rotation * car_point + gimbal_offset;
+        const Eigen::Vector3d camera_point = camera_rotation * car_point + camera_offset;
+        if (!first) out << ',';
+        first = false;
+        out << "{\"label\":\"" << label << "\",\"gimbal\":{\"x\":" << std::fixed
+            << std::setprecision(4) << gimbal_point.x() << ",\"y\":" << gimbal_point.y()
+            << ",\"z\":" << gimbal_point.z() << '}';
+        if (camera_point.z() > 1e-6)
+        {
+            const std::vector<cv::Point3d> object{
+                {camera_point.x(), camera_point.y(), camera_point.z()}};
+            std::vector<cv::Point2d> image;
+            cv::projectPoints(object, cv::Vec3d::all(0.0), cv::Vec3d::all(0.0), CAM, DIS, image);
+            if (!image.empty() && std::isfinite(image.front().x) && std::isfinite(image.front().y))
+                out << ",\"pixel\":{\"x\":" << std::setprecision(1) << image.front().x
+                    << ",\"y\":" << image.front().y << '}';
+        }
+        out << '}';
+    };
+
+    append("符心", targets.rune_pieces.front().rune_center);
+    for (std::size_t i = 0; i < targets.rune_pieces.size(); ++i)
+        append("符叶" + std::to_string(i + 1), targets.rune_pieces[i].armor_center);
+    out << ']';
+    return out.str();
+}
+
+// 每帧结算一次 PnP 中心列表，任何提前返回都发布空列表，避免网页残留上一帧的中心。
+struct PnpCenterPublisher
+{
+    std::string json = "[]";
+    ~PnpCenterPublisher() { ControlPlane::instance().publish_pnp_centers(std::move(json)); }
+};
+} // namespace
+
 PowerRuneProcessor::PowerRuneProcessor(RuneDecisionModule &rune_decision_module)
     : m_rune_decision_module(rune_decision_module)
 {
 }
 
+void PowerRuneProcessor::flush_gate_stats()
+{
+    GateStats &stats = m_gate_stats;
+    const std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (stats.last_log_ms == 0)
+    {
+        stats.last_log_ms = now_ms;
+        return;
+    }
+    const std::int64_t elapsed_ms = now_ms - stats.last_log_ms;
+    if (elapsed_ms < 1000)
+        return;
+
+    LOG(INFO) << "[RuneGate] frames=" << stats.frames * 1000 / elapsed_ms
+              << "/s nn_empty=" << stats.nn_empty
+              << " view_empty=" << stats.view_empty
+              << " blade_empty=" << stats.blade_empty
+              << " blades=" << stats.blades
+              << " inactive_usable=" << stats.inactive_usable
+              << " inactive_unusable=" << stats.inactive_unusable
+              << " unusable_armor=" << stats.unusable_armor
+              << " unusable_light_arm=" << stats.unusable_light_arm
+              << " unusable_R=" << stats.unusable_R
+              << " la_missing=" << stats.la_missing
+              << " la_solidity=" << stats.la_solidity
+              << " la_aspect=" << stats.la_aspect
+              << " la_vert_low=" << stats.la_vert_low
+              << " la_vert_high=" << stats.la_vert_high
+              << " la_border=" << stats.la_border
+              << " activated=" << stats.activated
+              << " plane_invalid=" << stats.plane_invalid
+              << " pieces_empty=" << stats.pieces_empty
+              << " pieces_multi=" << stats.pieces_multi
+              << " pieces_ok=" << stats.pieces_ok
+              << " filter_none=" << stats.filter_none
+              << " decision=" << stats.decision;
+
+    stats = GateStats{};
+    stats.last_log_ms = now_ms;
+}
+
 void PowerRuneProcessor::process_power_rune(const power_rune::RuneInput &detect_input)
 {
+    PnpCenterPublisher pnp_centers;
+    // 所有提前返回路径都要参与计数，离开本函数时结算一次。
+    struct GateFlushGuard
+    {
+        PowerRuneProcessor *self;
+        ~GateFlushGuard() { self->flush_gate_stats(); }
+    } gate_flush{this};
+
+    // 调参台视频流改为二值化结果，无法生成时回退到原图
+    cv::Mat binary_mask;
+    struct RuneVizPublisher
+    {
+        const cv::Mat &raw;
+        const cv::Mat &binary;
+        ~RuneVizPublisher()
+        {
+            const cv::Mat &image = binary.empty() ? raw : binary;
+            if (!image.empty())
+                ImgViz::enqueue_image_zero_copy("Rune/Raw", image);
+        }
+    } viz_publisher{detect_input.ori_mat, binary_mask};
+
+    ++m_gate_stats.frames;
+
     if ((int)J_POWER_RUNE.config_["debug"]["POWER_RUNE_DEBUG"])
     {
         J_POWER_RUNE.updateJson();
@@ -29,6 +161,7 @@ void PowerRuneProcessor::process_power_rune(const power_rune::RuneInput &detect_
     if (detect_input.nn_rune_infos.empty())
     {
         //没有网络结果，直接返回
+        ++m_gate_stats.nn_empty;
         return;
     }
 
@@ -38,6 +171,7 @@ void PowerRuneProcessor::process_power_rune(const power_rune::RuneInput &detect_
     if (rune_observation.rune_infos.empty())
     {
         //没有观测结果，直接返回
+        ++m_gate_stats.view_empty;
         return;
     }
     
@@ -91,6 +225,47 @@ void PowerRuneProcessor::process_power_rune(const power_rune::RuneInput &detect_
 
     //获取符号轮廓和语义信息
     RefinedRuneObservation refined_rune_observation = m_rune_observation_refiner.refine(rune_observation);//开销在release下大该0.3ms
+    binary_mask = refined_rune_observation.binary_mask;
+
+    //统计每片符叶在 construct_blade 之后是否具备投影准入条件
+    for (const auto &single_rune_blade_2D : refined_rune_observation.rune_blade_2D)
+    {
+        ++m_gate_stats.blades;
+        const bool is_inactive = single_rune_blade_2D.rune_state == RuneState::BigInactive
+                              || single_rune_blade_2D.rune_state == RuneState::SmallInactive;
+        if (!is_inactive)
+        {
+            ++m_gate_stats.activated;
+            continue;
+        }
+        if (Projector::is_valid_for_projection(single_rune_blade_2D))
+        {
+            ++m_gate_stats.inactive_usable;
+            continue;
+        }
+
+        ++m_gate_stats.inactive_unusable;
+        if (!single_rune_blade_2D.is_armor_module_usable)
+            ++m_gate_stats.unusable_armor;
+        if (!single_rune_blade_2D.is_light_arm_usable)
+        {
+            ++m_gate_stats.unusable_light_arm;
+            if (single_rune_blade_2D.light_arm_missing)
+                ++m_gate_stats.la_missing;
+            if (single_rune_blade_2D.light_arm_solidity_low)
+                ++m_gate_stats.la_solidity;
+            if (single_rune_blade_2D.light_arm_aspect_ratio_bad)
+                ++m_gate_stats.la_aspect;
+            if (single_rune_blade_2D.light_arm_vertices_low)
+                ++m_gate_stats.la_vert_low;
+            if (single_rune_blade_2D.light_arm_vertices_high)
+                ++m_gate_stats.la_vert_high;
+            if (single_rune_blade_2D.light_arm_near_border)
+                ++m_gate_stats.la_border;
+        }
+        if (!single_rune_blade_2D.is_center_R_usable)
+            ++m_gate_stats.unusable_R;
+    }
 
 #pragma region 
     if ((int)J_POWER_RUNE.config_["debug"]["POWER_RUNE_DEBUG"] &&
@@ -204,6 +379,7 @@ void PowerRuneProcessor::process_power_rune(const power_rune::RuneInput &detect_
     if(refined_rune_observation.rune_blade_2D.empty())
     {
         //没有传统识别结果,直接返回
+        ++m_gate_stats.blade_empty;
         return;
     }
 
@@ -225,8 +401,22 @@ void PowerRuneProcessor::process_power_rune(const power_rune::RuneInput &detect_
     //没有结果直接返回
     if (!inactive_targets.is_vaild)
     {
+        ++m_gate_stats.plane_invalid;
         return;
     }
+
+    //与相位估计器的准入条件保持一致：大符最多 2 片，小符只接受 1 片。
+    const std::size_t piece_limit = rune_observation.is_big_rune ? 2 : 1;
+    const std::size_t piece_count = inactive_targets.rune_pieces.size();
+    if (piece_count == 0)
+        ++m_gate_stats.pieces_empty;
+    else if (piece_count > piece_limit)
+        ++m_gate_stats.pieces_multi;
+    else
+        ++m_gate_stats.pieces_ok;
+    const bool pieces_acceptable = piece_count > 0 && piece_count <= piece_limit;
+
+    pnp_centers.json = pnp_centers_json(inactive_targets, refined_rune_observation.tf_tree);
     
     //估计相位和运动方程
     m_phase_motion_estimator.estimate_phase_motion(inactive_targets);
@@ -235,6 +425,9 @@ void PowerRuneProcessor::process_power_rune(const power_rune::RuneInput &detect_
     //没有结果直接跳过
     if (!rune_targets_opt.has_value())
     {
+        //片数不合格的已单独计数，这里只统计滤波侧（方向未定/候选不足）的拒帧。
+        if (pieces_acceptable)
+            ++m_gate_stats.filter_none;
         return;
     }
     
@@ -250,7 +443,9 @@ void PowerRuneProcessor::process_power_rune(const power_rune::RuneInput &detect_
     }
 #pragma endregion
 
+    m_rune_decision_module.set_projection_context(refined_rune_observation.tf_tree);
     m_rune_decision_module.update_decision_module(std::move(rune_targets));
+    ++m_gate_stats.decision;
 
 }
 

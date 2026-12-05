@@ -66,6 +66,13 @@ struct SingleRuneBlade2D
     bool is_armor_module_usable = false;//装甲板模块轮廓是否可以用于投影优化
     bool is_light_arm_usable = false;//灯臂是否可以用于投影优化
     bool is_center_R_usable = false;//中心R标是否可以用于投影优化
+    //灯臂不可用的细分原因，仅用于统计，可同时成立
+    bool light_arm_missing = false;//没有灯臂轮廓
+    bool light_arm_solidity_low = false;//矩形灯臂实心度不足
+    bool light_arm_aspect_ratio_bad = false;//矩形灯臂长宽比超差
+    bool light_arm_vertices_low = false;//峰形灯臂拐点过少
+    bool light_arm_vertices_high = false;//峰形灯臂拐点过多
+    bool light_arm_near_border = false;//峰形灯臂靠近边缘
 };
 
 //经过传统算法得到的符的信息
@@ -73,6 +80,7 @@ struct RefinedRuneObservation
 {
     std::vector<SingleRuneBlade2D> rune_blade_2D;//单个符叶
     cv::Mat ori_img;//原图
+    cv::Mat binary_mask;//全图尺度的二值化结果，仅用于调参台显示
     foxglove::Time timestamp;//原图对应的时间戳
     transform_tools::TFTree tf_tree;//tf_tree
     bool is_big_rune;//是否是大符

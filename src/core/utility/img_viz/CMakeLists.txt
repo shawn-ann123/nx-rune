@@ -4,6 +4,7 @@ find_package(OpenCV REQUIRED COMPONENTS core highgui imgcodecs)
 
 add_library(${lib_name}_lib SHARED
     src/img_viz.cpp
+    src/control_plane.cpp
 )
 
 target_compile_features(${lib_name}_lib PUBLIC cxx_std_20)

@@ -7,6 +7,7 @@
 #include <glog/logging.h>
 #include <opencv2/imgproc.hpp>
 #include "class_loader.hpp"
+#include "control_plane.hpp"
 #include "json.hpp"
 #include "time/time.hpp"
 
@@ -139,6 +140,20 @@ void RealCameraManager::process(const app::Context &context)
         std::this_thread::sleep_for(m_reconnect_delay);
         return;
     }
+    const auto metric_now = std::chrono::steady_clock::now();
+    if (m_last_metric_frame.time_since_epoch().count() != 0)
+    {
+        const double seconds = std::chrono::duration<double>(metric_now - m_last_metric_frame).count();
+        if (seconds > 0.0)
+        {
+            const double instantaneous = 1.0 / seconds;
+            m_smoothed_fps = m_smoothed_fps <= 0.0 ? instantaneous
+                : 0.9 * m_smoothed_fps + 0.1 * instantaneous;
+        }
+    }
+    m_last_metric_frame = metric_now;
+    const double latency_ms = std::max(0.0, timetool::minus_ms(timetool::now(), timestamp));
+    ControlPlane::instance().publish_camera(m_smoothed_fps, latency_ms, image.cols, image.rows);
     const std::shared_ptr<const ECSData> ecs = m_ecs_input->wait_next();
     InputFrame frame{*ecs, timestamp, std::move(image)};
     m_output->push(std::move(frame));

@@ -83,7 +83,7 @@ public:
 private:
 
     //提取轮廓
-    std::vector<std::vector<cv::Point>> extract_contours(const RuneInfo &rune_info, RuneInfo::Color color);
+    std::vector<std::vector<cv::Point>> extract_contours(const RuneInfo &rune_info, RuneInfo::Color color, cv::Mat &binary_mask);
     
     //轮廓约束和分类
     ConstrainedContours constrain_contours(const RuneInfo &rune_info, const std::vector<std::vector<cv::Point>> &contours);

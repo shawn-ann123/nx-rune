@@ -1,5 +1,7 @@
 #include"PowerRuneBallisticModel.hpp"
 
+#include <utility>
+
 SmallRuneBallisticModel::SmallRuneBallisticModel(
     Eigen::Vector3d rune_center,
     Eigen::Vector3d start_vector,
@@ -8,6 +10,7 @@ SmallRuneBallisticModel::SmallRuneBallisticModel(
     double rune_w,
     double armor_phase,
     double gune_length,
+    Eigen::Vector3d barrel_offset,
     double V_bullet,
     double k_total_coefficient,
     double gravity,
@@ -22,6 +25,7 @@ SmallRuneBallisticModel::SmallRuneBallisticModel(
       m_rune_w(rune_w),
       m_armor_phase(armor_phase),
       m_gune_length(gune_length),
+      m_barrel_offset(std::move(barrel_offset)),
       m_V_bullet(V_bullet),
       m_k_total_coefficient(k_total_coefficient),
       m_gravity(gravity),
@@ -39,6 +43,7 @@ BigRuneBallisticModel::BigRuneBallisticModel(
     const RuneTarget::BigRuneMotionModelParams &motion_model,
     double capture_to_reference_time_s,
     double gune_length,
+    Eigen::Vector3d barrel_offset,
     double V_bullet,
     double k_total_coefficient,
     double gravity,
@@ -56,6 +61,7 @@ BigRuneBallisticModel::BigRuneBallisticModel(
       m_speed_angular_frequency(motion_model.speed_angular_frequency),
       m_capture_to_reference_time_s(capture_to_reference_time_s),
       m_gune_length(gune_length),
+      m_barrel_offset(std::move(barrel_offset)),
       m_V_bullet(V_bullet),
       m_k_total_coefficient(k_total_coefficient),
       m_gravity(gravity),

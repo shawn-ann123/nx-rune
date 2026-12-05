@@ -10,12 +10,22 @@ RefinedRuneObservation RuneObservationRefiner::refine(const RuneObservation &run
     //准备输出结果
     RefinedRuneObservation refined_rune_observation;
     refined_rune_observation.rune_blade_2D.reserve(rune_observation.rune_infos.size());
+    if (!rune_observation.ori_img.empty())
+    {
+        refined_rune_observation.binary_mask =
+            cv::Mat::zeros(rune_observation.ori_img.size(), CV_8UC1);
+    }
 
     //遍历网络结果，进行传统算法的轮廓提取
     for (const auto & rune_info : rune_observation.rune_infos )
     {
         //获取特征轮廓
-        std::vector<std::vector<cv::Point>> contours = extract_contours(rune_info,rune_info.color);
+        cv::Mat blade_binary_mask;
+        std::vector<std::vector<cv::Point>> contours = extract_contours(rune_info,rune_info.color,blade_binary_mask);
+        if (!blade_binary_mask.empty() && !refined_rune_observation.binary_mask.empty())
+        {
+            blade_binary_mask.copyTo(refined_rune_observation.binary_mask(rune_info.view_rect));
+        }
 
         //获取约束过的轮廓
         ConstrainedContours constrained_contours = constrain_contours(rune_info, contours);
@@ -39,7 +49,7 @@ RefinedRuneObservation RuneObservationRefiner::refine(const RuneObservation &run
 
 }
 
-std::vector<std::vector<cv::Point>> RuneObservationRefiner::extract_contours(const RuneInfo &rune_info, RuneInfo::Color color)
+std::vector<std::vector<cv::Point>> RuneObservationRefiner::extract_contours(const RuneInfo &rune_info, RuneInfo::Color color, cv::Mat &binary_mask)
 {   
     const cv::Mat &view = rune_info.view;
     auto view_x_offset = rune_info.view_rect.x;
@@ -61,6 +71,8 @@ std::vector<std::vector<cv::Point>> RuneObservationRefiner::extract_contours(con
     // 提取轮廓
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(minus_mat_mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+
+    binary_mask = minus_mat_mask;
 
     if ((int)J_POWER_RUNE.config_["debug"]["POWER_RUNE_DEBUG"] &&
         (int)J_POWER_RUNE.config_["debug"]["POWER_RUNE_DEBUG_DETECT"] &&
@@ -346,6 +358,12 @@ SingleRuneBlade2D RuneObservationRefiner::construct_blade(bool is_big_rune, cons
         {
             RectangularDescriptor rectangular_descriptor(contours.light_arm_opt.value(), ori_img_rect);
             single_rune_blade_2D.is_light_arm_usable = rectangular_descriptor.is_usable();
+            single_rune_blade_2D.light_arm_solidity_low =
+                rectangular_descriptor.get_solidity() <= (double)J_POWER_RUNE.config_["contour_descriptor"]["solidity_threshold_rectangular"];
+            const float expect_aspect_ratio = (float)J_POWER_RUNE.config_["contour_descriptor"]["expect_aspect_ratio"];
+            single_rune_blade_2D.light_arm_aspect_ratio_bad =
+                std::fabs(expect_aspect_ratio - rectangular_descriptor.get_aspect_ratio()) / expect_aspect_ratio
+                >= (float)J_POWER_RUNE.config_["contour_descriptor"]["aspect_ratio_relative_error_threshold"];
         }
         else
         {
@@ -354,7 +372,16 @@ SingleRuneBlade2D RuneObservationRefiner::construct_blade(bool is_big_rune, cons
                 ori_img_rect,
                 is_big_rune);
             single_rune_blade_2D.is_light_arm_usable = peak_profile_descriptor.is_usable();
+            const int approx_contour_size = peak_profile_descriptor.get_approx_contour_size();
+            const int min_approx_contour_size = is_big_rune ? 8 : 12;
+            single_rune_blade_2D.light_arm_vertices_low = approx_contour_size < min_approx_contour_size;
+            single_rune_blade_2D.light_arm_vertices_high = approx_contour_size > 16;
+            single_rune_blade_2D.light_arm_near_border = peak_profile_descriptor.is_near_image_border();
         }
+    }
+    else
+    {
+        single_rune_blade_2D.light_arm_missing = true;
     }
 
     // R标

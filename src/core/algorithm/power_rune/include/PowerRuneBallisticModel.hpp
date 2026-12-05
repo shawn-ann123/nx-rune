@@ -58,6 +58,7 @@ public:
         double rune_w,                      // 角速度(已经含有方向)
         double armor_phase,                 // 相位
         double gune_length,                 // 枪口长度
+        Eigen::Vector3d barrel_offset,       // 枪管轴原点相对云台中心，云台系 x前y左z上
         double V_bullet,                    // 弹丸初速
         double k_total_coefficient,         // 总空气阻力系数
         double gravity,                     // 重力
@@ -98,9 +99,20 @@ public:
         integrate_rk4_fixed(flying_time, state);
         const T d_final = state[0];
         const T z_final = state[1];
-        const T X_bullet_predict = d_final * ceres::cos(yaw);
-        const T Y_bullet_predict = d_final * ceres::sin(yaw);
-        const T Z_bullet_predict = z_final;
+        // 枪管偏置定义在随目标 yaw/pitch 转动的云台系中。枪管长度仍沿枪管
+        // 前向轴参与积分，偏置只平移弹道起点，二者语义不重叠。
+        const Eigen::Matrix<T, 3, 1> barrel_offset = m_barrel_offset.cast<T>();
+        const T cos_yaw = ceres::cos(yaw);
+        const T sin_yaw = ceres::sin(yaw);
+        const T cos_pitch = ceres::cos(pitch);
+        const T sin_pitch = ceres::sin(pitch);
+        const T offset_forward = cos_pitch * barrel_offset.x() - sin_pitch * barrel_offset.z();
+        const T offset_x = cos_yaw * offset_forward - sin_yaw * barrel_offset.y();
+        const T offset_y = sin_yaw * offset_forward + cos_yaw * barrel_offset.y();
+        const T offset_z = sin_pitch * barrel_offset.x() + cos_pitch * barrel_offset.z();
+        const T X_bullet_predict = offset_x + d_final * cos_yaw;
+        const T Y_bullet_predict = offset_y + d_final * sin_yaw;
+        const T Z_bullet_predict = offset_z + z_final;
 
         //计算残差  
         residuals[0] = X_bullet_predict - X_armor_predict;
@@ -167,6 +179,7 @@ private:
     double m_rune_w;//角速度(已经含有方向)
     double m_armor_phase;//相位
     double m_gune_length;//枪口长度
+    Eigen::Vector3d m_barrel_offset;//枪管轴原点相对云台中心
     double m_V_bullet;//弹丸初速
     double m_k_total_coefficient;//总空气阻力系数
     double m_gravity;//重力
@@ -187,6 +200,7 @@ public:
         const RuneTarget::BigRuneMotionModelParams &motion_model, // 相位运动方程
         double capture_to_reference_time_s, // capture_timestamp - reference_timestamp（秒）
         double gune_length,                 // 枪口长度
+        Eigen::Vector3d barrel_offset,       // 枪管轴原点相对云台中心，云台系 x前y左z上
         double V_bullet,                    // 弹丸初速
         double k_total_coefficient,         // 总空气阻力系数
         double gravity,                     // 重力
@@ -235,9 +249,18 @@ public:
         integrate_rk4_fixed(flying_time, state);
         const T d_final = state[0];
         const T z_final = state[1];
-        const T X_bullet_predict = d_final * ceres::cos(yaw);
-        const T Y_bullet_predict = d_final * ceres::sin(yaw);
-        const T Z_bullet_predict = z_final;
+        const Eigen::Matrix<T, 3, 1> barrel_offset = m_barrel_offset.cast<T>();
+        const T cos_yaw = ceres::cos(yaw);
+        const T sin_yaw = ceres::sin(yaw);
+        const T cos_pitch = ceres::cos(pitch);
+        const T sin_pitch = ceres::sin(pitch);
+        const T offset_forward = cos_pitch * barrel_offset.x() - sin_pitch * barrel_offset.z();
+        const T offset_x = cos_yaw * offset_forward - sin_yaw * barrel_offset.y();
+        const T offset_y = sin_yaw * offset_forward + cos_yaw * barrel_offset.y();
+        const T offset_z = sin_pitch * barrel_offset.x() + cos_pitch * barrel_offset.z();
+        const T X_bullet_predict = offset_x + d_final * cos_yaw;
+        const T Y_bullet_predict = offset_y + d_final * sin_yaw;
+        const T Z_bullet_predict = offset_z + z_final;
 
         residuals[0] = X_bullet_predict - X_armor_predict;
         residuals[1] = Y_bullet_predict - Y_armor_predict;
@@ -304,6 +327,7 @@ private:
     double m_capture_to_reference_time_s;
 
     double m_gune_length;
+    Eigen::Vector3d m_barrel_offset;
     double m_V_bullet;
     double m_k_total_coefficient;
     double m_gravity;

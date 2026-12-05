@@ -42,6 +42,8 @@ private:
     bool m_flip_180 = false;
     std::chrono::milliseconds m_capture_timeout{50};
     std::chrono::milliseconds m_reconnect_delay{500};
+    std::chrono::steady_clock::time_point m_last_metric_frame{};
+    double m_smoothed_fps = 0.0;
     bool m_config_loaded = false;
 };
 } // namespace app_plugin

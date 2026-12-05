@@ -16,6 +16,7 @@
 #include "context.hpp"
 #include "google_logger/google_logger.hpp"
 #include "img_viz.hpp"
+#include "control_plane.hpp"
 
 
 struct PluginConfig
@@ -182,6 +183,7 @@ int main(int argc, char const *argv[])
     
     const RuntimeConfig runtime_config = read_runtime_config(config_path);
     ImgViz::init(runtime_config.visualize_enabled);
+    ControlPlane::instance().initialize();
 
     app::Context context;
     const std::vector<PluginThreadGroup> plugin_thread_groups =

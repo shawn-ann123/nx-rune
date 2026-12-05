@@ -8,6 +8,7 @@
 
 #include <glog/logging.h>
 #include "class_loader.hpp"
+#include "control_plane.hpp"
 #include "json.hpp"
 
 namespace
@@ -87,8 +88,11 @@ bool CanSendEncoder::connect_can()
 
 can_frame CanSendEncoder::build_frame(std::chrono::steady_clock::time_point now)
 {
-    const bool fresh = m_latest && now - m_last_result <= m_result_timeout;
-    const bool found = fresh && m_latest->is_find_buff;
+    const bool fresh = !ControlPlane::instance().restart_pending() &&
+                       m_latest && now - m_last_result <= m_result_timeout;
+    // 云台介入关闭时仍消费并保留算法结果，但只发送“不接管、不瞄准、不开火”的安全帧。
+    const bool found = ControlPlane::instance().gimbal_control_enabled() &&
+                       fresh && m_latest->is_find_buff;
     const bool fire_requested = found && m_latest->is_enable_fire;
 
     if (fire_requested && !m_previous_fire_request) m_single_fire_pending = true;

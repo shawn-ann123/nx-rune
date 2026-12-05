@@ -26,6 +26,7 @@ target_link_libraries(${CAMERA_MANAGER_PLUGIN_TARGET} PUBLIC
     class_loader_lib
     config_loader_lib
     google_logger_lib
+    img_viz_lib
     opencv_videoio
     opencv_imgproc
 )

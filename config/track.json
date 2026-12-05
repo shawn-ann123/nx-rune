@@ -1,12 +1,20 @@
 {
   "G_R_G_true": {
-    "Y_rotation_angle": 0.0,
-    "X_rotation_angle": 0.0
+    "X_rotation_angle": 0,
+    "Y_rotation_angle": 0
+  },
+  "extrinsic_bias": {
+    "pitch_deg": 0,
+    "roll_deg": 0,
+    "x_offset": 0,
+    "y_offset": 0,
+    "yaw_deg": 0,
+    "z_offset": 0
   },
   "transform": {
-    "x_offset": 0.0,
-    "y_offset": 0.0,
-    "z_offset": 70.0,
-    "camera_to_gimbal_rotation": [0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0]
+    "camera_to_gimbal_rotation": [0.00514497713880493, -0.00667006227357015, 0.999964519110239, -0.999843068025684, 0.0169174821284616, 0.00525719691672135, -0.0169519477119629, -0.999834640862028, -0.00658197546872304],
+    "x_offset": 44.9171154916067,
+    "y_offset": 0,
+    "z_offset": 53.9962136923449
   }
 }

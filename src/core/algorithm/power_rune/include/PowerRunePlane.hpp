@@ -223,6 +223,8 @@ public:
     const std::vector<const Eigen::Vector3d*>& get_sampled_model_points() const;
     std::vector<int> get_inactive_target_location_nums() const;
     const int get_another_inactivate_target_location_num() const;
+    //判断是否可以用于投影
+    static bool is_valid_for_projection(const SingleRuneBlade2D &single_rune_blade_2D);
 private:
     //单个符叶匹配对
     struct RuneBladeCorrespondence
@@ -254,7 +256,6 @@ private:
     bool minimize_chamfer_distance();//model-base优化
     void sample_model_points();//对模型点进行下采样
 
-    bool is_valid_for_projection(const SingleRuneBlade2D &single_rune_blade_2D);//判断是否可以用于投影
     Eigen::Vector3d calculate_direction_vector(const SingleRuneBlade2D &single_rune_blade_2D);//从符心到靶心的方向向量
 
     transform_tools::TFTree m_tf_tree;//tf_tree
