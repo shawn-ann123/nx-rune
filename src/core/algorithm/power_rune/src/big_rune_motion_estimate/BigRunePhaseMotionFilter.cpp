@@ -154,6 +154,11 @@ bool BigRunePhaseMotionFilter::try_build_motion_model()
 
     //进行数据连续化
     init_tracked_target_deque();
+    //残差门重启链路后追踪数据可能很少，避免运动方程拟合越界
+    if (m_tracked_target_deque.size() < 3)
+    {
+        return false;
+    }
     //进行拟合
     fit_motion_model();
     return m_is_motion_model_vaild;
@@ -168,17 +173,17 @@ bool BigRunePhaseMotionFilter::try_update_motion_model()
     }
 
     //旋转方向必然是确定的,应此不需要判断
-    //进行数据连续化
-    update_tracked_target_deque();
+    //进行数据连续化；无法解释的跳变已在其中清除追踪历史
+    if (!update_tracked_target_deque())
+    {
+        return false;
+    }
 
     //说明方程迭代出现了错误，需要重置
     if (need_reset_motion_for_abnormal_jump())
     {
         //不需要清空m_ori_candidate_targets_deque因为可以认为原始数据没有出现异常
-        m_is_motion_model_vaild = false;
-        m_jump_deque.clear();
-        m_tracked_target_deque.clear();
-        //m_ori_candidate_targets_deque.clear();
+        clear_tracking_history();
         LOG(ERROR) << "[BigRunePhaseMotionFilter]高频地判定为目标跳变";
         return false;
     }
@@ -335,16 +340,22 @@ void BigRunePhaseMotionFilter::init_tracked_target_deque()
 
         //选择目标
         int track_index = choose_tracked_target(m_ori_candidate_targets_deque[i]);
-        const bool is_jump = is_phase_jump(m_ori_candidate_targets_deque[i][track_index]);
+        const CandidateTarget &selected_target = m_ori_candidate_targets_deque[i][track_index];
+        const bool is_jump = is_phase_jump(selected_target);
         if (is_jump)
         {
-            //处理跳变情况
-            resolve_track_after_phase_jump(m_ori_candidate_targets_deque[i][track_index]);
+            //残差门不通过说明该跳变无法由 k 倍扇区角解释：清除已构建的历史，以本帧为新起点重新连续化
+            if (!resolve_track_after_phase_jump(selected_target))
+            {
+                m_tracked_target_deque.clear();
+                TrackedTarget root_target(selected_target);
+                m_tracked_target_deque.emplace_back(std::move(root_target));
+            }
         }
         else
         {
             // 正常进行角度连续化然后放入追踪队列
-            TrackedTarget track_target(m_ori_candidate_targets_deque[i][track_index]);
+            TrackedTarget track_target(selected_target);
             track_target.continuous_phase = accumulate_phase(m_tracked_target_deque.back().continuous_phase, track_target.phase);
             m_tracked_target_deque.emplace_back(std::move(track_target));
         }
@@ -519,7 +530,7 @@ double BigRunePhaseMotionFilter::guess_phase(foxglove::Time future_time)
     
 }
 
-void BigRunePhaseMotionFilter::update_tracked_target_deque()
+bool BigRunePhaseMotionFilter::update_tracked_target_deque()
 {
     // 弹出老的数据防止爆栈
     while (m_tracked_target_deque.size() >= m_ori_candidate_targets_deque.size() && !m_tracked_target_deque.empty())
@@ -531,21 +542,30 @@ void BigRunePhaseMotionFilter::update_tracked_target_deque()
 
     // 选择目标
     int track_index = choose_tracked_target(m_ori_candidate_targets_deque.back());
-    const bool is_jump = is_phase_jump(m_ori_candidate_targets_deque.back()[track_index]);
-    m_jump_deque.emplace_back(Jump(is_jump,m_ori_candidate_targets_deque.back()[track_index].capture_timestamp));
+    const CandidateTarget &selected_target = m_ori_candidate_targets_deque.back()[track_index];
+    const bool is_jump = is_phase_jump(selected_target);
+    bool jump_accepted = false;
 
     if (is_jump)
     {
-        // 处理跳变情况
-        resolve_track_after_phase_jump(m_ori_candidate_targets_deque.back()[track_index]);
+        // 残差门不通过：该跳变无法由 k 倍扇区角解释，清除历史链路，等待从原始候选窗口重建
+        jump_accepted = resolve_track_after_phase_jump(selected_target);
+        if (!jump_accepted)
+        {
+            clear_tracking_history();
+            return false;
+        }
     }
     else
     {
         // 正常进行角度连续化然后放入追踪队列
-        TrackedTarget track_target(m_ori_candidate_targets_deque.back()[track_index]);
+        TrackedTarget track_target(selected_target);
         track_target.continuous_phase = accumulate_phase(m_tracked_target_deque.back().continuous_phase, track_target.phase);
         m_tracked_target_deque.emplace_back(std::move(track_target));
     }
+
+    // 只有通过残差门的真实跳变才计入异常跳变率
+    m_jump_deque.emplace_back(Jump(jump_accepted, selected_target.capture_timestamp));
     
     //滤波
     //filter_with_motion();
@@ -585,9 +605,19 @@ void BigRunePhaseMotionFilter::update_tracked_target_deque()
             m_tracked_target_deque.back().phase);
     }
     }
+
+    return true;
 }
 
-void BigRunePhaseMotionFilter::resolve_track_after_phase_jump(const CandidateTarget &ori_candidate_target)
+void BigRunePhaseMotionFilter::clear_tracking_history()
+{
+    // 与异常跳变重置保持一致：保留原始候选窗口，作废运动方程并从下一帧重建
+    m_is_motion_model_vaild = false;
+    m_tracked_target_deque.clear();
+    m_jump_deque.clear();
+}
+
+bool BigRunePhaseMotionFilter::resolve_track_after_phase_jump(const CandidateTarget &ori_candidate_target)
 {
 
 
@@ -615,7 +645,16 @@ void BigRunePhaseMotionFilter::resolve_track_after_phase_jump(const CandidateTar
     double delta_phase = PRF::calculate_delta_phase<PRF::rad>(ori_candidate_target.phase, predict_phase);
 
     //判断切换的数目(4种情况:正负1/正负2)
-    constexpr double k_sector_phase = CV_2PI / 5.0;
+    //扇区角与残差门限来自配置；扇区角非法时退回 5 等分几何，门限 <= 0 表示关闭残差门
+    const cv::FileNode sector_node = J_POWER_RUNE.config_["big_phase_motion_estimate"]["jump_sector_phase_rad"];
+    const cv::FileNode threshold_node = J_POWER_RUNE.config_["big_phase_motion_estimate"]["jump_residual_threshold_rad"];
+    double k_sector_phase = sector_node.empty() ? CV_2PI / 5.0 : (double)sector_node;
+    if (k_sector_phase <= 0.0)
+    {
+        k_sector_phase = CV_2PI / 5.0;
+    }
+    const double jump_residual_threshold = threshold_node.empty() ? 0.15 : (double)threshold_node;
+
     int best_switch_count = 0;
     double best_residual = std::numeric_limits<double>::infinity();
     for (int k = -2; k <= 2; ++k)
@@ -634,8 +673,19 @@ void BigRunePhaseMotionFilter::resolve_track_after_phase_jump(const CandidateTar
         }
     }
 
+    //残差门：只有差角贴近 k 倍扇区角才认跳变；否则本次跳变无法解释，由调用方清除历史链路
+    if (jump_residual_threshold > 0.0 && best_residual >= jump_residual_threshold)
+    {
+        LOG_EVERY_N(WARNING, 10)
+            << "[BigRunePhaseMotionFilter]跳变残差超门限，清除追踪历史 delta=" << delta_phase
+            << " best_switch_count=" << best_switch_count
+            << " residual=" << best_residual
+            << " threshold=" << jump_residual_threshold;
+        return false;
+    }
+
     //对历史的追踪作修正
-    double phase_compensate = CV_2PI / 5.0 * best_switch_count;
+    double phase_compensate = k_sector_phase * best_switch_count;
     for (auto &tracked_target_item : m_tracked_target_deque)
     {
         tracked_target_item.continuous_phase += phase_compensate;
@@ -666,6 +716,8 @@ void BigRunePhaseMotionFilter::resolve_track_after_phase_jump(const CandidateTar
             tracked_target_item.continuous_phase += overflow_compensate;
         }
     }
+
+    return true;
 }
 
 double BigRunePhaseMotionFilter::accumulate_phase(const double &old_phase, const double &new_phase)

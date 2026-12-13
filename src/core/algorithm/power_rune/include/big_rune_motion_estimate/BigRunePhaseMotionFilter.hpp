@@ -38,13 +38,15 @@ protected:
     void update_ori_candidate_targets(std::vector<CandidateTarget> &&ori_candidate_targets);//更新候选目标队列
     bool try_build_motion_model();//尝试构建运动方程
     bool try_update_motion_model();//尝试更新运动方程
+    void clear_tracking_history();//清除追踪链路并作废运动方程
     bool confirm_rotation();//确定旋转方向
     void init_tracked_target_deque();//初始化追踪目标队列(即进行数据连续化)
     int choose_tracked_target(const std::vector<CandidateTarget> &ori_candidate_targets);//选择需要追踪的目标
     bool is_phase_jump(const CandidateTarget &ori_candidate_target);//相位是否出现了跳变
     double guess_phase(foxglove::Time future_time);//在没有运动方程的时候猜测在future_time时的相位
-    void update_tracked_target_deque();//更新追踪目标队列
-    void resolve_track_after_phase_jump(const CandidateTarget &ori_candidate_target);//目标切换的时候重新计算连续相位
+    bool update_tracked_target_deque();//更新追踪目标队列，返回 false 表示已清除追踪历史
+    // 返回 false 表示跳变无法用 k 倍扇区角解释：调用方需清除历史链路，不得平移历史后重建。
+    bool resolve_track_after_phase_jump(const CandidateTarget &ori_candidate_target);
     double accumulate_phase(const double &old_phase, const double &new_phase);//单步累加，用于连续化角度。输入旧的角度，新的角度。返回旧的角度的累加
     virtual void fit_motion_model() = 0;//拟合运动模型
 

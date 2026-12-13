@@ -8,6 +8,8 @@
     "highest_time_weight": 1,
     "inner_max_iterations": 40,
     "inner_tolerance": 0.01,
+    "jump_residual_threshold_rad": 0.15,
+    "jump_sector_phase_rad": 1.2566370614359172,
     "lambda_init": 0.01,
     "lambda_max": 1000000,
     "lambda_min": 1e-06,
@@ -15,8 +17,8 @@
     "max_omega_step": 0.05,
     "max_time_interval": 3,
     "min_data_size_to_build_motion_model": 50,
-    "omega_lower_bound": 1.884,
-    "omega_upper_bound": 2,
+    "omega_lower_bound": 1,
+    "omega_upper_bound": 3,
     "outer_max_iterations": 20,
     "outer_tolerance": 1e-05,
     "phase_constant_offset_radians_init": 0,
@@ -31,9 +33,9 @@
   },
   "big_rune_decision_module": {
     "critical_timeout": 5,
-    "fire_cooldown_time": 0.25,
-    "fire_cooldown_time_init": 0.1,
-    "fire_cooldown_time_reacquire": 0.5,
+    "fire_cooldown_time": 0.7,
+    "fire_cooldown_time_init": 0.2,
+    "fire_cooldown_time_reacquire": 0.2,
     "fire_remaining_time_threshold": 0.025,
     "max_life_time": 20,
     "switch_confirm_count": 5,
@@ -93,7 +95,7 @@
   },
   "feature_extract": {
     "blue_minus_red2bin_threshold": 62,
-    "red_minus_blue2bin_threshold": 50
+    "red_minus_blue2bin_threshold": 30
   },
   "offset": {
     "pitch": 0,
@@ -118,14 +120,14 @@
     "barrel_offset_x": 0,
     "barrel_offset_y": 0,
     "barrel_offset_z": 0.05,
-    "bullet_flying_speed": 23,
+    "bullet_flying_speed": 22,
     "delay_time": 0.08,
     "drag_coefficient": 0.42,
     "flying_time_max": 1,
     "gimbal_pitch_max": 0.75,
     "grivaty": 9.7887,
     "gune_length": 0,
-    "magnus_acceleration": -0.02,
+    "magnus_acceleration": -0.022,
     "radius": 0.7,
     "reference_area": 0.000227,
     "small_bullet_mass": 0.0032
@@ -144,7 +146,7 @@
   },
   "small_rune_decision_module": {
     "critical_timeout": 5,
-    "fire_cooldown_time": 0.5,
+    "fire_cooldown_time": 0.4,
     "fire_cooldown_time_init": 0.25,
     "fire_cooldown_time_reacquire": 0.25,
     "fire_remaining_time_threshold": 0.05,
