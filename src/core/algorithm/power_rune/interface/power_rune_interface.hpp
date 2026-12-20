@@ -26,6 +26,7 @@ enum class FireBlockReason : uint8_t
     InitialCooldown = 7,
     RequestWindowCooldown = 8,
     NotRuneMode = 9,
+    TrackingErrorNotConverging = 10,
 };
 
 //符的输入

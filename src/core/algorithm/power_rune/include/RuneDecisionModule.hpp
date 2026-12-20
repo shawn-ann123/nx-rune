@@ -34,13 +34,15 @@ private:
     uint8_t rune_mode(bool is_big_rune) const;//根据大小符选择发送模式
     const char *log_prefix(bool is_big_rune) const;//日志前缀
 
-    void solve_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool is_big_rune, bool aim_rune_center_only = false);//统一弹道求解入口
+    void solve_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool is_big_rune, bool aim_rune_center_only = false, bool fire_gate_passed = true);//统一弹道求解入口
     void solve_small_rune_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool aim_rune_center_only = false);//小符运动方程
-    void solve_big_rune_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool aim_rune_center_only = false);//大符运动方程
+    void solve_big_rune_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool aim_rune_center_only = false, bool fire_gate_passed = true);//大符运动方程
     double compensate_pitch(const Eigen::Vector3d &predict_armor_center);//由于弹道不拟合，所以需要对pitch进行补偿
     void recover2rune_center(const RuneTarget &rune_target, bool is_big_rune,double cap2now_interval);//超时后退化为指向符心
     inline void reset_cooldown();//重置冷却
     inline void apply_reacquire_cooldown(bool is_big_rune);//目标从无到有时等跟踪稳定再开火
+    void reset_big_tracking_error_gate();//重置大符跟踪误差收敛计数
+    void update_big_tracking_error_gate(double phase_residual);//更新大符跟踪误差收敛窗口
     bool need_change_target();//是否需要切换目标
     std::optional<cv::Point2f> project_car_point(const Eigen::Vector3d &point) const;
     void set_current_pixel(const Eigen::Vector3d &point);
@@ -54,6 +56,9 @@ private:
     bool m_is_valid = false;//是否是有效的决策器，即是否是通过数据构建且数据没有严重超时。
     bool m_is_big_rune = false;//当前跟踪目标对应的大/小符模式
     bool m_target_data_fresh = false;//上一帧是否拿到新鲜目标数据；断流后重新变新鲜时需重新套初始冷却
+    bool m_big_fire_gate_passed = false;//大符弹道解算成功后是否满足跟踪误差窗口门限
+    bool m_big_use_tracking_error_fire_gate = false;//是否启用新的大符跟踪误差收敛开火策略
+    std::deque<double> m_big_tracking_error_window;//大符相位预测残差滑动窗口
     power_rune::RuneSendData m_send_data{};//发送的数据(不需要保护,因为只有get_send_data会进行读写)
     transform_tools::TFTree m_projection_tf_tree;
     transform_tools::TFTree m_active_projection_tf_tree;

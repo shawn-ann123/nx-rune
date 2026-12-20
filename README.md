@@ -78,6 +78,12 @@ candump can0,203:7FF,204:7FF
 ./run.sh
 ```
 
+新增大符开火策略（默认仍为原策略；该入口启用跟踪残差窗口门限，窗口长度/阈值/下降比见 `config/power_rune.json` 中 `big_rune_decision_module.fire_tracking_error_*`）：
+
+```bash
+./run_big_converge.sh
+```
+
 另开终端核验输出：
 
 ```bash

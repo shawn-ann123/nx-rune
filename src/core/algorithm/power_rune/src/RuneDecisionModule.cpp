@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <span>
+#include <string_view>
 
 namespace
 {
@@ -35,6 +37,12 @@ using namespace transform_tools;
 RuneDecisionModule::RuneDecisionModule()
     : m_send_time(function::getNowTimestamp())
 {
+    if (const char *strategy = std::getenv("POWER_RUNE_BIG_FIRE_STRATEGY");
+        strategy != nullptr &&
+        (std::string_view(strategy) == "tracking_error_decrease" || std::string_view(strategy) == "1"))
+    {
+        m_big_use_tracking_error_fire_gate = true;
+    }
     m_built_time = function::getNowTimestamp();
     m_is_valid = false;
     reset_cooldown();
@@ -122,6 +130,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         m_rune_target = std::move(rune_target);
         m_is_valid = true;
         reset_cooldown();
+        reset_big_tracking_error_gate();
         //首次出现/超时后重捕：跟踪尚未稳定，按重捕稳定冷却等待再开火。
         apply_reacquire_cooldown(is_big_rune);
         return;
@@ -134,6 +143,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         m_built_time = rune_target.capture_timestamp;
         m_rune_target = std::move(rune_target);
         reset_cooldown();
+        reset_big_tracking_error_gate();
         return;
     }
 
@@ -154,6 +164,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         motion_model.phase_constant_offset_radians;
 
         double delta_phase = PRF::calculate_delta_phase<PRF::rad>(rune_target.phase, predict_phase);
+        update_big_tracking_error_gate(delta_phase);
         if (std::fabs(delta_phase) > (double)decision_config["target_switch_threshold"])
         {
             //出现跳变,那么需要放入缓冲队列
@@ -171,6 +182,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
                 m_built_time = m_pending_targets.back().capture_timestamp;
                 m_rune_target = m_pending_targets.back();
                 reset_cooldown();
+                reset_big_tracking_error_gate();
                 return;
             }
             
@@ -256,6 +268,7 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
     //准备获取快照
     RuneTarget rune_target;
     double time_interval;//追踪器建立到现在的时间
+    bool big_fire_gate_passed = true;
     const auto &decision_config = J_POWER_RUNE.config_[decision_config_key(is_big_rune)];
 
     //进行严重超时判断
@@ -286,6 +299,8 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
 
         //运行到此处说明数据至少没有严重超时，进行快照
         rune_target = m_rune_target;
+        big_fire_gate_passed =
+            !is_big_rune || !m_big_use_tracking_error_fire_gate || m_big_fire_gate_passed;
         m_active_projection_tf_tree = m_projection_tf_tree;
         m_active_projection_valid = m_projection_context_valid;
     }
@@ -325,6 +340,8 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
     {
         m_target_data_fresh = true;
         apply_reacquire_cooldown(is_big_rune);
+        std::lock_guard<std::mutex> lock(m_data_mutex);
+        reset_big_tracking_error_gate();
     }
 
     //如果到达了追踪器的寿命
@@ -341,7 +358,7 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
     else
     {
         //运行到此处说明是连续击打同一个目标， 正常调用弹道模型进行解算
-        solve_ballistic(rune_target, function::timestampMinus(function::getNowTimestamp(), rune_target.capture_timestamp) * 0.001, is_big_rune);
+        solve_ballistic(rune_target, function::timestampMinus(function::getNowTimestamp(), rune_target.capture_timestamp) * 0.001, is_big_rune, false, big_fire_gate_passed);
     }
 
     /* 
@@ -448,11 +465,11 @@ const char *RuneDecisionModule::log_prefix(bool is_big_rune) const
     return is_big_rune ? "BigRuneDecisionModule" : "SmallRuneDecisionModule";
 }
 
-void RuneDecisionModule::solve_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool is_big_rune, bool aim_rune_center_only)
+void RuneDecisionModule::solve_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool is_big_rune, bool aim_rune_center_only, bool fire_gate_passed)
 {
     if (is_big_rune)
     {
-        solve_big_rune_ballistic(rune_target, algorithmic_time, aim_rune_center_only);
+        solve_big_rune_ballistic(rune_target, algorithmic_time, aim_rune_center_only, fire_gate_passed);
         return;
     }
 
@@ -658,7 +675,7 @@ void RuneDecisionModule::solve_small_rune_ballistic(const RuneTarget &rune_targe
     }
 }
 
-void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool aim_rune_center_only)
+void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target, double algorithmic_time, bool aim_rune_center_only, bool fire_gate_passed)
 {
     //准备参数
     const auto &ballistic_config = J_POWER_RUNE.config_["rune_ballistic_model"];
@@ -748,9 +765,20 @@ void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target,
     //求解成功
     m_send_data.mode = rune_mode(true);
     m_send_data.is_find_buff = true;
-    m_send_data.is_enable_fire = true;
+    // 原策略此处只要解算成功就允许开火；新策略把条件改为
+    // 解算成功且跟踪残差窗口门限通过，通过后执行完全相同的开火操作。
+    if (fire_gate_passed)
+    {
+        m_send_data.is_enable_fire = true;
+        m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::None);
+    }
+    else
+    {
+        m_send_data.is_enable_fire = false;
+        m_send_data.fire_block_reason = static_cast<uint8_t>(
+            power_rune::FireBlockReason::TrackingErrorNotConverging);
+    }
     m_send_data.ballistic_status = static_cast<uint8_t>(power_rune::BallisticSolveStatus::Solved);
-    m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::None);
     m_send_data.yaw = param[1];
 
     const double t_predict_from_ref = capture_to_reference_time_s + algorithmic_time + delay_time + param[0];
@@ -954,6 +982,63 @@ inline void RuneDecisionModule::apply_reacquire_cooldown(bool is_big_rune)
         m_fire_enable_time_until.store(reacquire_cooldown);
         m_fire_cooldown_kind.store(1);
     }
+}
+
+void RuneDecisionModule::reset_big_tracking_error_gate()
+{
+    m_big_fire_gate_passed = !m_big_use_tracking_error_fire_gate;
+    m_big_tracking_error_window.clear();
+}
+
+void RuneDecisionModule::update_big_tracking_error_gate(double phase_residual)
+{
+    if (!m_big_use_tracking_error_fire_gate)
+    {
+        m_big_fire_gate_passed = true;
+        return;
+    }
+    const auto &decision_config = J_POWER_RUNE.config_["big_rune_decision_module"];
+    const cv::FileNode frames_node = decision_config["fire_tracking_error_window_frames"];
+    const cv::FileNode threshold_node = decision_config["fire_tracking_error_rms_threshold_rad"];
+    const cv::FileNode ratio_node = decision_config["fire_tracking_error_window_drop_ratio"];
+    const int window_frames = frames_node.empty() ? 8 : static_cast<int>(frames_node);
+    const double rms_threshold = threshold_node.empty() ? 0.04 : static_cast<double>(threshold_node);
+    const double drop_ratio = ratio_node.empty() ? 0.5 : static_cast<double>(ratio_node);
+    if (window_frames <= 0 || rms_threshold <= 0.0)
+    {
+        m_big_fire_gate_passed = true;
+        return;
+    }
+
+    m_big_tracking_error_window.push_back(phase_residual);
+    const std::size_t keep = static_cast<std::size_t>(window_frames) * 2;
+    while (m_big_tracking_error_window.size() > keep)
+    {
+        m_big_tracking_error_window.pop_front();
+    }
+    if (static_cast<int>(m_big_tracking_error_window.size()) < window_frames * 2)
+    {
+        m_big_fire_gate_passed = false;
+        return;
+    }
+
+    const auto window_rms = [this, window_frames](std::size_t offset_from_end)
+    {
+        double sum_sq = 0.0;
+        const std::size_t n = m_big_tracking_error_window.size();
+        for (std::size_t i = 0; i < static_cast<std::size_t>(window_frames); ++i)
+        {
+            const double err = m_big_tracking_error_window[n - 1 - offset_from_end - i];
+            sum_sq += err * err;
+        }
+        return std::sqrt(sum_sq / static_cast<double>(window_frames));
+    };
+    const double current_rms = window_rms(0);
+    const double previous_rms = window_rms(static_cast<std::size_t>(window_frames));
+
+    m_big_fire_gate_passed =
+        (current_rms <= rms_threshold && previous_rms <= rms_threshold) ||
+        current_rms <= drop_ratio * previous_rms;
 }
 
 bool RuneDecisionModule::need_change_target()

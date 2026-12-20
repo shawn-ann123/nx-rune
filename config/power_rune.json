@@ -37,6 +37,9 @@
     "fire_cooldown_time_init": 0.2,
     "fire_cooldown_time_reacquire": 0.2,
     "fire_remaining_time_threshold": 0.025,
+    "fire_tracking_error_window_frames": 8,
+    "fire_tracking_error_rms_threshold_rad": 0.04,
+    "fire_tracking_error_window_drop_ratio": 0.5,
     "max_life_time": 20,
     "switch_confirm_count": 5,
     "target_switch_threshold": 0.3
