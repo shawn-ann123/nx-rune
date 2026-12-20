@@ -181,7 +181,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
             {
                 m_built_time = m_pending_targets.back().capture_timestamp;
                 m_rune_target = m_pending_targets.back();
-                reset_cooldown();
+                reset_cooldown_for_target_switch();
                 reset_big_tracking_error_gate();
                 return;
             }
@@ -224,7 +224,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         {
             m_built_time = rune_target.capture_timestamp;
             m_rune_target = std::move(rune_target);
-            reset_cooldown();
+            reset_cooldown_for_target_switch();
             return;
         }
 
@@ -964,6 +964,13 @@ inline void RuneDecisionModule::reset_cooldown()
     //重置初始冷却，即重新观察到目标之后等待多久才会开火
     m_fire_enable_time_until.store((double)decision_config["fire_cooldown_time_init"]);
     m_fire_cooldown_kind.store(1);
+}
+
+inline void RuneDecisionModule::reset_cooldown_for_target_switch()
+{
+    //0.7s 剩余冷却只约束同一个扇叶：切换后清掉旧目标冷却，但新目标仍要等初始禁射和重捕稳定冷却
+    reset_cooldown();
+    apply_reacquire_cooldown(m_is_big_rune);
 }
 
 inline void RuneDecisionModule::apply_reacquire_cooldown(bool is_big_rune)

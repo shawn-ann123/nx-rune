@@ -40,6 +40,7 @@ private:
     double compensate_pitch(const Eigen::Vector3d &predict_armor_center);//由于弹道不拟合，所以需要对pitch进行补偿
     void recover2rune_center(const RuneTarget &rune_target, bool is_big_rune,double cap2now_interval);//超时后退化为指向符心
     inline void reset_cooldown();//重置冷却
+    inline void reset_cooldown_for_target_switch();//切换扇叶只清剩余冷却，保留初始禁射与重捕冷却
     inline void apply_reacquire_cooldown(bool is_big_rune);//目标从无到有时等跟踪稳定再开火
     void reset_big_tracking_error_gate();//重置大符跟踪误差收敛计数
     void update_big_tracking_error_gate(double phase_residual);//更新大符跟踪误差收敛窗口
