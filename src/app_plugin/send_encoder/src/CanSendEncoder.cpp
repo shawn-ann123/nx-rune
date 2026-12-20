@@ -122,8 +122,15 @@ can_frame CanSendEncoder::build_frame(std::chrono::steady_clock::time_point now)
     {
         const double pitch = m_pitch_scale * m_latest->pitch + m_pitch_offset_deg;
         const double yaw = m_yaw_scale * m_latest->yaw + m_yaw_offset_deg;
-        write_i16_le(frame.data + 4, degrees_to_centidegrees(pitch, m_pitch_min_deg, m_pitch_max_deg));
-        write_i16_le(frame.data + 6, degrees_to_centidegrees(yaw, m_yaw_min_deg, m_yaw_max_deg));
+        m_last_pitch_centideg = degrees_to_centidegrees(pitch, m_pitch_min_deg, m_pitch_max_deg);
+        m_last_yaw_centideg = degrees_to_centidegrees(yaw, m_yaw_min_deg, m_yaw_max_deg);
+        m_has_last_angle = true;
+    }
+    if (m_has_last_angle)
+    {
+        // 上游未找到目标时下发 0 角，沿用上次有效角度，避免 CAN 角度在预测角与 0 之间跳变
+        write_i16_le(frame.data + 4, m_last_pitch_centideg);
+        write_i16_le(frame.data + 6, m_last_yaw_centideg);
     }
     return frame;
 }

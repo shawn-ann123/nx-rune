@@ -44,6 +44,9 @@ private:
     std::uint8_t m_fire_mode = 3;
     bool m_previous_fire_request = false;
     bool m_single_fire_pending = false;
+    std::int16_t m_last_pitch_centideg = 0;
+    std::int16_t m_last_yaw_centideg = 0;
+    bool m_has_last_angle = false;
     bool m_config_loaded = false;
 };
 } // namespace app_plugin

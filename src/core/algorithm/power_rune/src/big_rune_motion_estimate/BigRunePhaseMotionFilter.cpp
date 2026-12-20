@@ -553,6 +553,8 @@ bool BigRunePhaseMotionFilter::update_tracked_target_deque()
         if (!jump_accepted)
         {
             clear_tracking_history();
+            // 原始窗口同样作废，避免后续重建回放同一批坏数据反复触发残差门
+            m_ori_candidate_targets_deque.clear();
             return false;
         }
     }
