@@ -1000,10 +1000,8 @@ void RuneDecisionModule::update_big_tracking_error_gate(double phase_residual)
     const auto &decision_config = J_POWER_RUNE.config_["big_rune_decision_module"];
     const cv::FileNode frames_node = decision_config["fire_tracking_error_window_frames"];
     const cv::FileNode threshold_node = decision_config["fire_tracking_error_rms_threshold_rad"];
-    const cv::FileNode ratio_node = decision_config["fire_tracking_error_window_drop_ratio"];
     const int window_frames = frames_node.empty() ? 8 : static_cast<int>(frames_node);
     const double rms_threshold = threshold_node.empty() ? 0.04 : static_cast<double>(threshold_node);
-    const double drop_ratio = ratio_node.empty() ? 0.5 : static_cast<double>(ratio_node);
     if (window_frames <= 0 || rms_threshold <= 0.0)
     {
         m_big_fire_gate_passed = true;
@@ -1036,9 +1034,7 @@ void RuneDecisionModule::update_big_tracking_error_gate(double phase_residual)
     const double current_rms = window_rms(0);
     const double previous_rms = window_rms(static_cast<std::size_t>(window_frames));
 
-    m_big_fire_gate_passed =
-        (current_rms <= rms_threshold && previous_rms <= rms_threshold) ||
-        current_rms <= drop_ratio * previous_rms;
+    m_big_fire_gate_passed = current_rms <= rms_threshold && previous_rms <= rms_threshold;
 }
 
 bool RuneDecisionModule::need_change_target()

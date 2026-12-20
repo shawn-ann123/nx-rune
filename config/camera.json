@@ -6,7 +6,7 @@
     "capture_timeout_ms": 50,
     "device": "",
     "device_index": 0,
-    "exposure": 5,
+    "exposure": 4,
     "flip_180": 1,
     "fourcc": "MJPG",
     "fps": 210,
