@@ -354,9 +354,24 @@ void BigRunePhaseMotionFilter::init_tracked_target_deque()
         }
         else
         {
-            // 正常进行角度连续化然后放入追踪队列
+            // 正常进行角度连续化：基于预测连续相位展开，避免丢帧跨半圈(>π)时被折叠到反方向
+            double reference_phase = m_tracked_target_deque.back().continuous_phase;
+            if (m_is_motion_model_vaild)
+            {
+                const double t = function::timestampMinus(selected_target.capture_timestamp, m_big_rune_motion_model.reference_timestamp) * 0.001;
+                const double omega_t = m_big_rune_motion_model.speed_angular_frequency * t;
+                reference_phase =
+                    m_big_rune_motion_model.phase_cos_coefficient * std::cos(omega_t) +
+                    m_big_rune_motion_model.phase_sin_coefficient * std::sin(omega_t) +
+                    m_big_rune_motion_model.phase_linear_velocity * t +
+                    m_big_rune_motion_model.phase_constant_offset_radians;
+            }
+            else
+            {
+                reference_phase = guess_phase(selected_target.capture_timestamp);
+            }
             TrackedTarget track_target(selected_target);
-            track_target.continuous_phase = accumulate_phase(m_tracked_target_deque.back().continuous_phase, track_target.phase);
+            track_target.continuous_phase = accumulate_phase(reference_phase, track_target.phase);
             m_tracked_target_deque.emplace_back(std::move(track_target));
         }
     }
@@ -560,9 +575,24 @@ bool BigRunePhaseMotionFilter::update_tracked_target_deque()
     }
     else
     {
-        // 正常进行角度连续化然后放入追踪队列
+        // 正常进行角度连续化：基于预测连续相位展开，避免丢帧跨半圈(>π)时被折叠到反方向
+        double reference_phase = m_tracked_target_deque.back().continuous_phase;
+        if (m_is_motion_model_vaild)
+        {
+            const double t = function::timestampMinus(selected_target.capture_timestamp, m_big_rune_motion_model.reference_timestamp) * 0.001;
+            const double omega_t = m_big_rune_motion_model.speed_angular_frequency * t;
+            reference_phase =
+                m_big_rune_motion_model.phase_cos_coefficient * std::cos(omega_t) +
+                m_big_rune_motion_model.phase_sin_coefficient * std::sin(omega_t) +
+                m_big_rune_motion_model.phase_linear_velocity * t +
+                m_big_rune_motion_model.phase_constant_offset_radians;
+        }
+        else
+        {
+            reference_phase = guess_phase(selected_target.capture_timestamp);
+        }
         TrackedTarget track_target(selected_target);
-        track_target.continuous_phase = accumulate_phase(m_tracked_target_deque.back().continuous_phase, track_target.phase);
+        track_target.continuous_phase = accumulate_phase(reference_phase, track_target.phase);
         m_tracked_target_deque.emplace_back(std::move(track_target));
     }
 
@@ -666,8 +696,8 @@ bool BigRunePhaseMotionFilter::resolve_track_after_phase_jump(const CandidateTar
             continue;
         }
 
-        //计算残差(差角与理想差角的差)
-        double residual = std::fabs(delta_phase - k * k_sector_phase);
+        //计算残差(差角与理想差角的周期最短差，修复 ±π 边界未 wrap 的问题)
+        double residual = std::fabs(PRF::calculate_delta_phase<PRF::rad>(delta_phase, k * k_sector_phase));
         if (residual < best_residual)
         {
             best_residual = residual;
@@ -693,10 +723,10 @@ bool BigRunePhaseMotionFilter::resolve_track_after_phase_jump(const CandidateTar
         tracked_target_item.continuous_phase += phase_compensate;
     }
 
-    // 将新的目标加入追踪队列
+    // 将新的目标加入追踪队列：基于补偿后的预测连续相位展开，避免丢帧跨半圈(>π)时整圈折叠
     TrackedTarget continuous_target(ori_candidate_target);
     continuous_target.switch_num = best_switch_count;
-    continuous_target.continuous_phase = accumulate_phase(m_tracked_target_deque.back().continuous_phase, continuous_target.phase);
+    continuous_target.continuous_phase = accumulate_phase(predict_phase + phase_compensate, continuous_target.phase);
     m_tracked_target_deque.emplace_back(std::move(continuous_target));
     
     //滤波
