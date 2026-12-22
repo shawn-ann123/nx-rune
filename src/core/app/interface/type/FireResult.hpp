@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include "type/ECSData.hpp"
 
 
@@ -11,5 +12,6 @@ struct FireResult
     bool is_enable_fire = false;
     bool is_find_buff = false;
     bool is_keep_shooting = true;
+    std::uint64_t target_switch_seq = 0;
 
 };

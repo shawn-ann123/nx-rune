@@ -156,6 +156,7 @@ void RunePlannerControl::process(const app::Context &context)
 
         result.is_find_target = static_cast<bool>(rune_data.is_find_buff);
         result.is_find_buff = static_cast<bool>(rune_data.is_find_buff);
+        result.target_switch_seq = rune_data.target_switch_seq;
         const bool algorithm_ready =
             static_cast<bool>(rune_data.is_enable_fire) && result.is_find_buff;
         const bool algorithm_fire_request =

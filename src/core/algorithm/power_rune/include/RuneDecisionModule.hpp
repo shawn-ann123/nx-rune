@@ -58,6 +58,7 @@ private:
     bool m_is_big_rune = false;//当前跟踪目标对应的大/小符模式
     bool m_target_data_fresh = false;//上一帧是否拿到新鲜目标数据；断流后重新变新鲜时需重新套初始冷却
     bool m_is_pending_target_switch = false;//大符检测到疑似目标切换、等待确认期间立即禁射
+    std::uint32_t m_target_switch_seq = 0;//目标切换或重捕版本号
     bool m_big_fire_gate_passed = false;//大符弹道解算成功后是否满足跟踪误差窗口门限
     bool m_big_use_tracking_error_fire_gate = false;//是否启用新的大符跟踪误差收敛开火策略
     std::deque<double> m_big_tracking_error_window;//大符相位预测残差滑动窗口

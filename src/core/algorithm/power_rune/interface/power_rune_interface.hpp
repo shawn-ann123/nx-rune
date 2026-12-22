@@ -69,6 +69,7 @@ struct RuneSendData
     uint8_t fire_block_reason = static_cast<uint8_t>(FireBlockReason::NoTarget);
     float cooldown_remaining_s = 0.0F;
     float target_data_age_s = 0.0F;
+    uint32_t target_switch_seq = 0; // 目标切换或断流重捕时递增，用于下游 MPC 触发快权重切换
 };
 
 

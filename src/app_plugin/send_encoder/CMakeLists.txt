@@ -13,6 +13,7 @@ target_link_libraries(${SEND_ENCODER_PLUGIN_TARGET} PUBLIC
     app_interface_lib
     class_loader_lib
     config_loader_lib
+    gimbal_mpc_lib
     google_logger_lib
     hardware_io_lib
     img_viz_lib

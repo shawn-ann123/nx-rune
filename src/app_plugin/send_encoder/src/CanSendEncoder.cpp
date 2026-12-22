@@ -26,6 +26,13 @@ std::int16_t degrees_to_centidegrees(double value, double minimum, double maximu
     const long rounded = std::lround(bounded * 100.0);
     return static_cast<std::int16_t>(std::clamp(rounded, -32768L, 32767L));
 }
+
+double wrap_180_deg(double deg)
+{
+    double r = std::fmod(deg + 180.0, 360.0);
+    if (r < 0.0) r += 360.0;
+    return r - 180.0;
+}
 } // namespace
 
 namespace app_plugin
@@ -61,6 +68,19 @@ void CanSendEncoder::load_config()
         throw std::runtime_error("invalid shoot_buff_mode or shoot_mode_when_fire");
     if (m_yaw_min_deg > m_yaw_max_deg || m_pitch_min_deg > m_pitch_max_deg)
         throw std::runtime_error("invalid send angle limits");
+
+    // 加载 100 Hz 双轴 MPC 配置，并使限位不超出 can.json 的安全边界
+    gimbal_mpc::GimbalMpcConfig mpc_cfg =
+        gimbal_mpc::GimbalMpcConfig::load_from_json((SEND_ENCODER_CONFIG_DIR / "gimbal_mpc.json").string());
+    mpc_cfg.yaw.min_deg = std::max(mpc_cfg.yaw.min_deg, m_yaw_min_deg);
+    mpc_cfg.yaw.max_deg = std::min(mpc_cfg.yaw.max_deg, m_yaw_max_deg);
+    mpc_cfg.pitch.min_deg = std::max(mpc_cfg.pitch.min_deg, m_pitch_min_deg);
+    mpc_cfg.pitch.max_deg = std::min(mpc_cfg.pitch.max_deg, m_pitch_max_deg);
+    m_mpc.configure(mpc_cfg);
+    LOG(INFO) << "[SendEncoder] GimbalMPC loaded: enabled=" << mpc_cfg.enabled
+              << " dt=" << mpc_cfg.dt_s << "s yaw=" << mpc_cfg.yaw.enabled
+              << " pitch=" << mpc_cfg.pitch.enabled;
+
     m_next_send = std::chrono::steady_clock::now();
     m_config_loaded = true;
 }
@@ -68,6 +88,7 @@ void CanSendEncoder::load_config()
 void CanSendEncoder::initialize_endpoint(const app::Context &context)
 {
     if (!m_input) m_input.emplace(context.get_buffer_subscriber<FireResult>(this));
+    if (!m_ecs_input) m_ecs_input.emplace(context.get_channel_subscriber<ECSData>(this, {}, true));
 }
 
 bool CanSendEncoder::connect_can()
@@ -86,7 +107,7 @@ bool CanSendEncoder::connect_can()
     }
 }
 
-can_frame CanSendEncoder::build_frame(std::chrono::steady_clock::time_point now)
+can_frame CanSendEncoder::build_frame(std::chrono::steady_clock::time_point now, double loop_dt_s)
 {
     const bool fresh = !ControlPlane::instance().restart_pending() &&
                        m_latest && now - m_last_result <= m_result_timeout;
@@ -120,11 +141,45 @@ can_frame CanSendEncoder::build_frame(std::chrono::steady_clock::time_point now)
     frame.data[3] = 0xEEU;
     if (found)
     {
-        const double pitch = m_pitch_scale * m_latest->pitch + m_pitch_offset_deg;
-        const double yaw = m_yaw_scale * m_latest->yaw + m_yaw_offset_deg;
-        m_last_pitch_centideg = degrees_to_centidegrees(pitch, m_pitch_min_deg, m_pitch_max_deg);
-        m_last_yaw_centideg = degrees_to_centidegrees(yaw, m_yaw_min_deg, m_yaw_max_deg);
+        const double raw_pitch_ecs = m_pitch_scale * m_latest->pitch + m_pitch_offset_deg;
+        const double raw_yaw_ecs = m_yaw_scale * m_latest->yaw + m_yaw_offset_deg;
+
+        double cmd_yaw_ecs = raw_yaw_ecs;
+        double cmd_pitch_ecs = raw_pitch_ecs;
+        if (m_mpc.enabled() && m_latest_ecs)
+        {
+            const double age_s = std::clamp(
+                std::chrono::duration<double>(now - m_last_result).count(),
+                0.0,
+                std::chrono::duration<double>(m_result_timeout).count());
+            const double target_yaw_now = wrap_180_deg(raw_yaw_ecs + m_target_yaw_rate_deg_s * age_s);
+            const double target_pitch_now = std::clamp(
+                raw_pitch_ecs + m_target_pitch_rate_deg_s * age_s, m_pitch_min_deg, m_pitch_max_deg);
+
+            const gimbal_mpc::GimbalMpcOutput mpc_out = m_mpc.update(
+                true,
+                m_latest->target_switch_seq,
+                target_yaw_now,
+                target_pitch_now,
+                m_target_yaw_rate_deg_s,
+                m_target_pitch_rate_deg_s,
+                m_latest_ecs->yaw,
+                m_latest_ecs->pitch,
+                loop_dt_s);
+            cmd_yaw_ecs = mpc_out.yaw.command_deg;
+            cmd_pitch_ecs = mpc_out.pitch.command_deg;
+        }
+
+        m_last_pitch_centideg = degrees_to_centidegrees(cmd_pitch_ecs, m_pitch_min_deg, m_pitch_max_deg);
+        m_last_yaw_centideg = degrees_to_centidegrees(cmd_yaw_ecs, m_yaw_min_deg, m_yaw_max_deg);
         m_has_last_angle = true;
+    }
+    else if (m_mpc.enabled() && m_latest_ecs)
+    {
+        // 未找到目标或关闭接管时通知 MPC 进入 Hold 状态
+        m_mpc.update(
+            false, 0, m_latest_ecs->yaw, m_latest_ecs->pitch, 0.0, 0.0,
+            m_latest_ecs->yaw, m_latest_ecs->pitch, loop_dt_s);
     }
     if (m_has_last_angle)
     {
@@ -140,23 +195,73 @@ void CanSendEncoder::process(const app::Context &context)
     if (!m_config_loaded) load_config();
     initialize_endpoint(context);
 
+    if (const auto ecs = m_ecs_input->try_get_new())
+    {
+        m_latest_ecs = *ecs;
+    }
+
     if (const std::optional<FireResult> result = m_input->try_pop())
     {
         if (std::isfinite(result->yaw) && std::isfinite(result->pitch))
         {
+            const auto rx_now = std::chrono::steady_clock::now();
+            const double yaw_ecs = m_yaw_scale * result->yaw + m_yaw_offset_deg;
+            const double pitch_ecs = m_pitch_scale * result->pitch + m_pitch_offset_deg;
+            if (result->is_find_buff)
+            {
+                const double dt_s = m_has_prev_target
+                    ? std::chrono::duration<double>(rx_now - m_last_result).count()
+                    : 0.0;
+                const bool switched =
+                    !m_has_prev_target || result->target_switch_seq != m_prev_target_switch_seq;
+                if (switched || dt_s < 0.004 || dt_s > 0.15)
+                {
+                    m_target_yaw_rate_deg_s = 0.0;
+                    m_target_pitch_rate_deg_s = 0.0;
+                }
+                else
+                {
+                    constexpr double kRateAlpha = 0.45;
+                    const double raw_yaw_rate = std::clamp(
+                        wrap_180_deg(yaw_ecs - m_prev_target_yaw_ecs) / dt_s, -360.0, 360.0);
+                    const double raw_pitch_rate = std::clamp(
+                        (pitch_ecs - m_prev_target_pitch_ecs) / dt_s, -240.0, 240.0);
+                    m_target_yaw_rate_deg_s =
+                        kRateAlpha * raw_yaw_rate + (1.0 - kRateAlpha) * m_target_yaw_rate_deg_s;
+                    m_target_pitch_rate_deg_s =
+                        kRateAlpha * raw_pitch_rate + (1.0 - kRateAlpha) * m_target_pitch_rate_deg_s;
+                }
+                m_prev_target_yaw_ecs = yaw_ecs;
+                m_prev_target_pitch_ecs = pitch_ecs;
+                m_prev_target_switch_seq = result->target_switch_seq;
+                m_has_prev_target = true;
+            }
+            else
+            {
+                m_has_prev_target = false;
+                m_target_yaw_rate_deg_s = 0.0;
+                m_target_pitch_rate_deg_s = 0.0;
+            }
             m_latest = *result;
-            m_last_result = std::chrono::steady_clock::now();
+            m_last_result = rx_now;
         }
         else
         {
             LOG_EVERY_N(ERROR, 20) << "[SendEncoder] rejected non-finite pitch/yaw";
             m_latest.reset();
+            m_has_prev_target = false;
         }
     }
 
     const auto now = std::chrono::steady_clock::now();
     if (now < m_next_send) std::this_thread::sleep_until(m_next_send);
     const auto send_time = std::chrono::steady_clock::now();
+    const double loop_dt_s = m_has_last_send
+        ? std::clamp(std::chrono::duration<double>(send_time - m_last_send).count(), 0.001, 0.05)
+        : std::chrono::duration<double>(m_period).count();
+    m_last_send = send_time;
+    m_has_last_send = true;
+
     m_next_send += m_period;
     if (send_time > m_next_send + 4 * m_period) m_next_send = send_time + m_period;
 
@@ -165,7 +270,7 @@ void CanSendEncoder::process(const app::Context &context)
         std::this_thread::sleep_for(m_reconnect_delay);
         return;
     }
-    const can_frame frame = build_frame(send_time);
+    const can_frame frame = build_frame(send_time, loop_dt_s);
     if (!m_can.send(frame))
     {
         LOG_EVERY_N(ERROR, 20) << "[SendEncoder] 0x100 transmit failed; reconnecting";

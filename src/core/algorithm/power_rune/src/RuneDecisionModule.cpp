@@ -130,6 +130,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         m_rune_target = std::move(rune_target);
         m_is_valid = true;
         m_is_pending_target_switch = false;
+        ++m_target_switch_seq;
         reset_cooldown();
         reset_big_tracking_error_gate();
         //首次出现/超时后重捕：跟踪尚未稳定，按重捕稳定冷却等待再开火。
@@ -144,6 +145,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         m_built_time = rune_target.capture_timestamp;
         m_rune_target = std::move(rune_target);
         m_is_pending_target_switch = false;
+        ++m_target_switch_seq;
         reset_cooldown();
         reset_big_tracking_error_gate();
         return;
@@ -185,6 +187,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
                 m_built_time = m_pending_targets.back().capture_timestamp;
                 m_rune_target = m_pending_targets.back();
                 m_is_pending_target_switch = false;
+                ++m_target_switch_seq;
                 reset_cooldown_for_target_switch();
                 reset_big_tracking_error_gate();
                 return;
@@ -230,6 +233,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         {
             m_built_time = rune_target.capture_timestamp;
             m_rune_target = std::move(rune_target);
+            ++m_target_switch_seq;
             reset_cooldown_for_target_switch();
             return;
         }
@@ -276,6 +280,7 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
     double time_interval;//追踪器建立到现在的时间
     bool big_fire_gate_passed = true;
     bool pending_target_switch = false;
+    std::uint32_t target_switch_seq = 0;
     const auto &decision_config = J_POWER_RUNE.config_[decision_config_key(is_big_rune)];
 
     //进行严重超时判断
@@ -309,6 +314,7 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
         big_fire_gate_passed =
             !is_big_rune || !m_big_use_tracking_error_fire_gate || m_big_fire_gate_passed;
         pending_target_switch = is_big_rune && m_is_pending_target_switch;
+        target_switch_seq = m_target_switch_seq;
         m_active_projection_tf_tree = m_projection_tf_tree;
         m_active_projection_valid = m_projection_context_valid;
     }
@@ -349,8 +355,11 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
         m_target_data_fresh = true;
         apply_reacquire_cooldown(is_big_rune);
         std::lock_guard<std::mutex> lock(m_data_mutex);
+        ++m_target_switch_seq;
+        target_switch_seq = m_target_switch_seq;
         reset_big_tracking_error_gate();
     }
+    m_send_data.target_switch_seq = target_switch_seq;
 
     //如果到达了追踪器的寿命
     if (time_interval > (double)decision_config["max_life_time"])

@@ -33,5 +33,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
 endif()
 
 
+add_subdirectory(third_party/tinympc)
 add_subdirectory(src/core)
 add_subdirectory(src/app_plugin)
+add_subdirectory(tools/motor_id)

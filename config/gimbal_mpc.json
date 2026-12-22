@@ -1,0 +1,92 @@
+{
+  "gimbal_mpc": {
+    "enabled": 1,
+    "dt_s": 0.01,
+    "yaw": {
+      "enabled": 1,
+      "wrap_180": 1,
+      "min_deg": -180.0,
+      "max_deg": 180.0,
+      "feedback_lpf_alpha": 0.87,
+      "step_jump_trigger_deg": 6.0,
+      "settle_error_deg": 1.5,
+      "settle_confirm_steps": 3,
+      "max_fast_switch_s": 0.35,
+      "plant": {
+        "input_gain": 0.947152,
+        "wn_rad_s": 49.832588,
+        "zeta": 0.534690,
+        "input_lag_s": 0.0
+      },
+      "smooth": {
+        "horizon": 20,
+        "track_q": 3200.0,
+        "rate_q": 0.0,
+        "command_q": 1000.0,
+        "command_track_target": 1,
+        "delta_r": 25000.0,
+        "max_rate_deg_s": 360.0,
+        "max_lead_deg": 4.0,
+        "moving_command_bounds": 0,
+        "max_state_rate_deg_s": 720.0,
+        "output_stage_ratio": 0.0
+      },
+      "fast_switch": {
+        "horizon": 15,
+        "track_q": 6000.0,
+        "rate_q": 0.0,
+        "command_q": 500.0,
+        "command_track_target": 1,
+        "delta_r": 2000.0,
+        "max_rate_deg_s": 540.0,
+        "max_lead_deg": 18.0,
+        "moving_command_bounds": 0,
+        "max_state_rate_deg_s": 720.0,
+        "output_stage_ratio": 0.0
+      }
+    },
+    "pitch": {
+      "enabled": 1,
+      "wrap_180": 0,
+      "min_deg": -45.0,
+      "max_deg": 45.0,
+      "feedback_lpf_alpha": 0.85,
+      "step_jump_trigger_deg": 4.0,
+      "settle_error_deg": 1.2,
+      "settle_confirm_steps": 3,
+      "max_fast_switch_s": 0.35,
+      "plant": {
+        "input_gain": 1.0,
+        "wn_rad_s": 32.0,
+        "zeta": 0.75,
+        "input_lag_s": 0.0
+      },
+      "smooth": {
+        "horizon": 20,
+        "track_q": 2800.0,
+        "rate_q": 0.0,
+        "command_q": 900.0,
+        "command_track_target": 1,
+        "delta_r": 22000.0,
+        "max_rate_deg_s": 240.0,
+        "max_lead_deg": 3.5,
+        "moving_command_bounds": 0,
+        "max_state_rate_deg_s": 480.0,
+        "output_stage_ratio": 0.0
+      },
+      "fast_switch": {
+        "horizon": 15,
+        "track_q": 5500.0,
+        "rate_q": 0.0,
+        "command_q": 450.0,
+        "command_track_target": 1,
+        "delta_r": 1800.0,
+        "max_rate_deg_s": 360.0,
+        "max_lead_deg": 14.0,
+        "moving_command_bounds": 0,
+        "max_state_rate_deg_s": 480.0,
+        "output_stage_ratio": 0.0
+      }
+    }
+  }
+}
