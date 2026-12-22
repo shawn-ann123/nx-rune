@@ -423,34 +423,71 @@ void BigRunePhaseMotionFilter::init_tracked_target_deque()
 
 int BigRunePhaseMotionFilter::choose_tracked_target(const std::vector<CandidateTarget> &ori_candidate_targets)
 {
-    //选择目标的逻辑
-    //如果只有一个目标:直接选择这个目标
-    //如果有两个目标：选择在相位上更加领先的目标
+    //选择目标的逻辑：
+    //1. 只有一个目标：直接选择 0
+    //2. 多个目标且已有追踪历史：优先选择与预测相位最接近且在 target_switch_threshold 内的目标（时序关联，防双叶闪烁跳叶）
+    //3. 无追踪历史或所有候选都超出门限（真实换叶/新建段）：回退到按旋转方向选择相位超前的目标
 
-    int target_index = 0;
-    if (ori_candidate_targets.size() == 1)
+    if (ori_candidate_targets.size() <= 1)
     {
-        //只有一个目标,直接选择这个目标
-        target_index =0;
+        return 0;
     }
-    else
+
+    if (!m_tracked_target_deque.empty())
     {
-        //计算差角
-        double delta_phase_between = PRF::calculate_delta_phase<PRF::rad>(ori_candidate_targets[0].phase, ori_candidate_targets[1].phase);
-        if (delta_phase_between > 0)
+        const foxglove::Time &cur_timestamp = ori_candidate_targets[0].capture_timestamp;
+        double predict_phase = 0.0;
+        if (m_is_motion_model_vaild)
         {
-            //说明0在相位上超前
-            m_rotation_direction == RotationDirection::clockwise ? target_index = 0 : target_index = 1;
+            const double t = function::timestampMinus(cur_timestamp, m_big_rune_motion_model.reference_timestamp) * 0.001;
+            const double omega_t = m_big_rune_motion_model.speed_angular_frequency * t;
+            predict_phase =
+                m_big_rune_motion_model.phase_cos_coefficient * std::cos(omega_t) +
+                m_big_rune_motion_model.phase_sin_coefficient * std::sin(omega_t) +
+                m_big_rune_motion_model.phase_linear_velocity * t +
+                m_big_rune_motion_model.phase_constant_offset_radians;
         }
         else
         {
-            //说明1在相位上超前
-            m_rotation_direction == RotationDirection::clockwise ? target_index = 1 : target_index = 0;
+            predict_phase = guess_phase(cur_timestamp);
+        }
+
+        const double switch_threshold =
+            static_cast<double>(J_POWER_RUNE.config_["big_phase_motion_estimate"]["target_switch_threshold"]);
+        int best_index = -1;
+        double best_err = std::numeric_limits<double>::infinity();
+        for (int i = 0; i < static_cast<int>(ori_candidate_targets.size()); ++i)
+        {
+            const double err = std::fabs(
+                PRF::calculate_delta_phase<PRF::rad>(predict_phase, ori_candidate_targets[i].phase));
+            if (err < best_err)
+            {
+                best_err = err;
+                best_index = i;
+            }
+        }
+
+        if (best_index >= 0 && best_err <= switch_threshold)
+        {
+            return best_index;
         }
     }
 
-    return target_index;
+    // 回退逻辑：选择在旋转方向上相位超前的目标
+    int target_index = 0;
+    double delta_phase_between = PRF::calculate_delta_phase<PRF::rad>(ori_candidate_targets[0].phase, ori_candidate_targets[1].phase);
+    if (delta_phase_between > 0)
+    {
+        //说明0在相位上超前
+        m_rotation_direction == RotationDirection::clockwise ? target_index = 0 : target_index = 1;
+    }
+    else
+    {
+        //说明1在相位上超前
+        m_rotation_direction == RotationDirection::clockwise ? target_index = 1 : target_index = 0;
+    }
 
+    return target_index;
 }
 
 bool BigRunePhaseMotionFilter::is_phase_jump(const CandidateTarget &ori_candidate_target)

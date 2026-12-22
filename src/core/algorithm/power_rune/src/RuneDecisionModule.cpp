@@ -129,6 +129,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         m_built_time = rune_target.capture_timestamp;
         m_rune_target = std::move(rune_target);
         m_is_valid = true;
+        m_is_pending_target_switch = false;
         reset_cooldown();
         reset_big_tracking_error_gate();
         //首次出现/超时后重捕：跟踪尚未稳定，按重捕稳定冷却等待再开火。
@@ -142,6 +143,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
     {
         m_built_time = rune_target.capture_timestamp;
         m_rune_target = std::move(rune_target);
+        m_is_pending_target_switch = false;
         reset_cooldown();
         reset_big_tracking_error_gate();
         return;
@@ -174,13 +176,15 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
             bool is_need_change = need_change_target();
             if (!is_need_change)
             {
-                //不需要,那么不作处理,保持目标不变
+                //疑似目标切换等待确认期间：保持旧目标指向，但立即禁射
+                m_is_pending_target_switch = true;
                 return;
             }
             else
             {
                 m_built_time = m_pending_targets.back().capture_timestamp;
                 m_rune_target = m_pending_targets.back();
+                m_is_pending_target_switch = false;
                 reset_cooldown_for_target_switch();
                 reset_big_tracking_error_gate();
                 return;
@@ -211,6 +215,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
             
 
 
+            m_is_pending_target_switch = false;
             m_rune_target = std::move(rune_target);
             return;
         }
@@ -219,6 +224,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
     else
     {
         // 对于小符来说，直接切换即可(并且由于小符运动速度较慢，不需要用预测的相位进行判断)
+        m_is_pending_target_switch = false;
         double delta_phase = PRF::calculate_delta_phase<PRF::rad>(rune_target.phase, m_rune_target.phase);
         if (std::fabs(delta_phase) > (double)decision_config["target_switch_threshold"])
         {
@@ -269,6 +275,7 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
     RuneTarget rune_target;
     double time_interval;//追踪器建立到现在的时间
     bool big_fire_gate_passed = true;
+    bool pending_target_switch = false;
     const auto &decision_config = J_POWER_RUNE.config_[decision_config_key(is_big_rune)];
 
     //进行严重超时判断
@@ -301,6 +308,7 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
         rune_target = m_rune_target;
         big_fire_gate_passed =
             !is_big_rune || !m_big_use_tracking_error_fire_gate || m_big_fire_gate_passed;
+        pending_target_switch = is_big_rune && m_is_pending_target_switch;
         m_active_projection_tf_tree = m_projection_tf_tree;
         m_active_projection_valid = m_projection_context_valid;
     }
@@ -359,6 +367,12 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
     {
         //运行到此处说明是连续击打同一个目标， 正常调用弹道模型进行解算
         solve_ballistic(rune_target, function::timestampMinus(function::getNowTimestamp(), rune_target.capture_timestamp) * 0.001, is_big_rune, false, big_fire_gate_passed);
+        if (pending_target_switch)
+        {
+            //疑似切换确认期间只维持指向，立即禁射，防止对即将熄灭的旧目标开火
+            m_send_data.is_enable_fire = false;
+            m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::TargetDataStale);
+        }
     }
 
     /* 
