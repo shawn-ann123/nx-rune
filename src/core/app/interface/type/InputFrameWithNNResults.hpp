@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <vector>
 #include <opencv2/core.hpp>
 
@@ -9,6 +10,10 @@ struct NNRuneInfo
 {
     cv::Point top, left, right, bottom , point_R;
     int class_id;//0是未击打，1是已击打
+    float confidence = 1.0F;
+    std::array<cv::Point2f, 5> keypoints_f{}; // 0:top, 1:left, 2:R, 3:right, 4:bottom
+    std::array<float, 5> keypoint_confidences{1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+    bool has_float_keypoints = false;
 };
 
 struct NNArmorInfo

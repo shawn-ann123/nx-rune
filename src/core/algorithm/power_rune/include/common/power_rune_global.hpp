@@ -155,6 +155,15 @@ struct RuneTarget
 
     //小符运动方程(仅有角速度即可)
     double angular_velocity;
+
+    // V-APF 预测不确定度、概率环门控与 5 槽位直通切换
+    bool has_vapf_uncertainty = false;
+    bool vapf_plane_locked = true;
+    double vapf_sigma_theta_rad = 0.0;
+    double vapf_p_hit = 1.0;
+    double vapf_expected_ring = 10.0;
+    bool vapf_fire_allowed = true;
+    bool vapf_direct_slot_switch = false;
 };
 
 

@@ -160,6 +160,10 @@ void RuneTrackerManager::process(const app::Context &context)
             converted.bottom = detection.bottom;
             converted.point_R = detection.point_R;
             converted.class_id = detection.class_id;
+            converted.confidence = detection.confidence;
+            converted.keypoints_f = detection.keypoints_f;
+            converted.keypoint_confidences = detection.keypoint_confidences;
+            converted.has_float_keypoints = detection.has_float_keypoints;
             rune_input.nn_rune_infos.emplace_back(converted);
         }
 

@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include "PowerRuneBallisticModel.hpp"
@@ -19,6 +20,10 @@ public:
 
     //获取火控决策所需的结构体
     power_rune::RuneSendData get_send_data(bool is_big_rune);
+
+    // 开火上升沿回调（通知 5 槽位状态机进入弹丸在飞 InFlight 状态）
+    using ShotFiredCallback = std::function<void(double t_fire_sec, double flight_time_s, double p_hit)>;
+    void set_shot_fired_callback(ShotFiredCallback cb) { m_shot_fired_callback = std::move(cb); }
 
     //传入符心，起始向量，转轴，半径，相位。得到靶心
     static inline Eigen::Vector3d calculate_armor_module_center(
@@ -72,4 +77,7 @@ private:
     std::atomic<double> m_fire_enable_time_until;//距离fire_enable还有多久(冷却)
     // 0: 无冷却，1: 新目标初始冷却，2: 单次请求窗口后的循环冷却。
     std::atomic<uint8_t> m_fire_cooldown_kind{0};
+    double m_last_flight_time_s = 0.27;
+    bool m_prev_enable_fire = false;
+    ShotFiredCallback m_shot_fired_callback;
 };

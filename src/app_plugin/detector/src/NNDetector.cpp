@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +19,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -321,6 +323,11 @@ public:
             !m_context->setTensorAddress(m_output_name.c_str(), m_device_output))
             throw std::runtime_error("failed to bind TensorRT tensor addresses");
 
+        if (const char *enh = std::getenv("NN_DETECTOR_ENHANCED");
+            enh != nullptr && std::string_view(enh) == "0")
+        {
+            m_enhanced = false;
+        }
         LOG(INFO) << "[NNDetector] initialized CUDA/TensorRT rune model; model=" << m_config.model_path
                   << ", engine_cache=" << m_config.engine_cache_path
                   << ", fp16=" << (m_config.fp16 ? "requested" : "disabled")
@@ -330,10 +337,11 @@ public:
                   << ", conf=" << m_config.confidence_threshold
                   << ", kconf=" << m_config.keypoint_confidence_threshold
                   << ", nms=" << m_config.nms_distance
-                  << ", min_valid_kpts=" << m_config.minimum_valid_keypoints;
+                  << ", min_valid_kpts=" << m_config.minimum_valid_keypoints
+                  << ", enhanced=" << (m_enhanced ? 1 : 0);
     }
 
-    std::vector<Detection> infer(const cv::Mat &source)
+    std::vector<Detection> infer(const cv::Mat &source, int my_color = -1)
     {
         const cv::Mat bgr = normalize_input(source);
         LetterboxResult letterbox = preprocess_letterbox(bgr);
@@ -371,7 +379,7 @@ public:
                    "cudaMemcpyAsync(output)");
         check_cuda(cudaStreamSynchronize(m_stream), "cudaStreamSynchronize");
 
-        return postprocess(letterbox, source.cols, source.rows);
+        return postprocess(letterbox, bgr, my_color);
     }
 
     std::vector<NNRuneInfo> convert_for_mode(const std::vector<Detection> &detections, AimMode mode) const
@@ -392,6 +400,10 @@ public:
             rune.right = to_integer_point(detection.keypoints[3]);
             rune.bottom = to_integer_point(detection.keypoints[4]);
             rune.class_id = published_class;
+            rune.confidence = detection.confidence;
+            rune.keypoints_f = detection.keypoints;
+            rune.keypoint_confidences = detection.keypoint_confidences;
+            rune.has_float_keypoints = true;
             result.emplace_back(std::move(rune));
         }
         return result;
@@ -579,11 +591,91 @@ private:
         return result;
     }
 
+    static float compute_ring_diam(const Detection &d)
+    {
+        const float d04 = cv::norm(d.keypoints[0] - d.keypoints[4]);
+        const float d13 = cv::norm(d.keypoints[1] - d.keypoints[3]);
+        return 0.5F * (d04 + d13);
+    }
+
+    static bool check_2d_geometry(const Detection &d)
+    {
+        const cv::Point2f &p0 = d.keypoints[0];
+        const cv::Point2f &p1 = d.keypoints[1];
+        const cv::Point2f &p2 = d.keypoints[2];
+        const cv::Point2f &p3 = d.keypoints[3];
+        const cv::Point2f &p4 = d.keypoints[4];
+
+        const float d04 = cv::norm(p0 - p4);
+        const float d13 = cv::norm(p1 - p3);
+        if (d04 < 8.0F || d13 < 8.0F)
+            return false;
+        const float aspect = d04 / std::max(d13, 1e-3F);
+        if (aspect < 0.35F || aspect > 2.8F)
+            return false;
+
+        const cv::Point2f v04 = p4 - p0;
+        const cv::Point2f v13 = p3 - p1;
+        const float quad_area = 0.5F * std::abs(v04.x * v13.y - v04.y * v13.x);
+        if (quad_area < 0.25F * d04 * d13)
+            return false;
+
+        if (d.keypoint_confidences[2] >= 0.15F)
+        {
+            const cv::Point2f armor_c = 0.25F * (p0 + p1 + p3 + p4);
+            const float arm_px = cv::norm(armor_c - p2);
+            const float ring_d = 0.5F * (d04 + d13);
+            const float ratio = arm_px / std::max(ring_d, 1e-3F);
+            if (ratio < 0.8F || ratio > 5.0F)
+                return false;
+        }
+        return true;
+    }
+
+    static bool check_color_sample(const cv::Mat &bgr, const Detection &d, int my_color)
+    {
+        if (bgr.empty() || bgr.type() != CV_8UC3 || (my_color != 0 && my_color != 1))
+            return true;
+
+        const cv::Point2f &p0 = d.keypoints[0];
+        const cv::Point2f &p1 = d.keypoints[1];
+        const cv::Point2f &p3 = d.keypoints[3];
+        const cv::Point2f &p4 = d.keypoints[4];
+        const cv::Point2f c = 0.25F * (p0 + p1 + p3 + p4);
+
+        const std::array<cv::Point2f, 4> ring_pts{p0, p3, p4, p1};
+        double diff_sum = 0.0;
+        int cnt = 0;
+        auto sample_pt = [&](const cv::Point2f &pt)
+        {
+            const int x = std::clamp(static_cast<int>(std::lround(pt.x)), 0, bgr.cols - 1);
+            const int y = std::clamp(static_cast<int>(std::lround(pt.y)), 0, bgr.rows - 1);
+            const cv::Vec3b px = bgr.at<cv::Vec3b>(y, x);
+            const double rb = static_cast<double>(px[2]) - static_cast<double>(px[0]);
+            diff_sum += (my_color == 0) ? rb : -rb;
+            ++cnt;
+        };
+        for (int e = 0; e < 4; ++e)
+        {
+            const cv::Point2f &a = ring_pts[e];
+            const cv::Point2f &b = ring_pts[(e + 1) % 4];
+            sample_pt(a);
+            sample_pt(0.5F * (a + b));
+            sample_pt(0.5F * (a + c));
+        }
+        sample_pt(c);
+
+        const double mean_diff = (cnt > 0) ? (diff_sum / static_cast<double>(cnt)) : 0.0;
+        return mean_diff >= -15.0;
+    }
+
     std::vector<Detection> postprocess(
         const LetterboxResult &letterbox,
-        int original_width,
-        int original_height)
+        const cv::Mat &bgr,
+        int my_color)
     {
+        const int original_width = bgr.cols;
+        const int original_height = bgr.rows;
         const float *const output = m_host_output.data();
 
         const auto value_at = [this, output](int channel, int anchor)
@@ -592,6 +684,10 @@ private:
                        ? output[channel * m_anchor_count + anchor]
                        : output[anchor * m_output_channels + channel];
         };
+
+        const float conf_floor = m_enhanced
+                                     ? std::min(0.10F, m_config.confidence_threshold)
+                                     : m_config.confidence_threshold;
 
         std::vector<Detection> detections;
         detections.reserve(64);
@@ -608,7 +704,7 @@ private:
                     best_class = class_index;
                 }
             }
-            if (best_class < 0 || best_confidence < m_config.confidence_threshold)
+            if (best_class < 0 || best_confidence < conf_floor)
                 continue;
 
             Detection detection;
@@ -616,6 +712,7 @@ private:
             detection.confidence = best_confidence;
 
             int valid_keypoints = 0;
+            int valid_ring_kpts = 0;
             float keypoint_confidence_sum = 0.0F;
             cv::Point2f valid_center{0.0F, 0.0F};
             bool invalid_keypoint = false;
@@ -629,8 +726,9 @@ private:
                           letterbox.scale;
                 const float keypoint_confidence = value_at(base + 2, anchor);
 
+                const float margin = m_enhanced ? -20.0F : 0.0F;
                 if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(keypoint_confidence) ||
-                    x < 0.0F || y < 0.0F)
+                    x < margin || y < margin)
                 {
                     invalid_keypoint = true;
                     break;
@@ -644,22 +742,144 @@ private:
                 if (keypoint_confidence >= m_config.keypoint_confidence_threshold)
                 {
                     ++valid_keypoints;
+                    if (keypoint != 2)
+                        ++valid_ring_kpts;
                     keypoint_confidence_sum += keypoint_confidence;
                     valid_center += detection.keypoints[keypoint];
                 }
             }
 
-            if (invalid_keypoint || valid_keypoints < m_config.minimum_valid_keypoints)
+            if (invalid_keypoint)
+                continue;
+
+            const bool kpt_ok = m_enhanced
+                                    ? (valid_keypoints >= m_config.minimum_valid_keypoints || valid_ring_kpts == 4)
+                                    : (valid_keypoints >= m_config.minimum_valid_keypoints);
+            if (!kpt_ok || valid_keypoints == 0)
                 continue;
 
             const float mean_keypoint_confidence =
                 keypoint_confidence_sum / static_cast<float>(valid_keypoints);
             detection.quality = detection.confidence * mean_keypoint_confidence;
-            detection.center = valid_center * (1.0F / static_cast<float>(valid_keypoints));
+            detection.center = 0.25F * (detection.keypoints[0] + detection.keypoints[1] +
+                                        detection.keypoints[3] + detection.keypoints[4]);
+
+            if (m_enhanced)
+            {
+                if (!check_2d_geometry(detection))
+                    continue;
+                if (!check_color_sample(bgr, detection, my_color))
+                    continue;
+            }
             detections.emplace_back(std::move(detection));
         }
 
-        return center_distance_nms(std::move(detections));
+        if (!m_enhanced)
+            return center_distance_nms(std::move(detections));
+
+        std::vector<Detection> kept = scale_adaptive_wkf_nms(std::move(detections));
+        return filter_common_r_center(std::move(kept));
+    }
+
+    std::vector<Detection> scale_adaptive_wkf_nms(std::vector<Detection> detections) const
+    {
+        std::sort(
+            detections.begin(),
+            detections.end(),
+            [](const Detection &left, const Detection &right)
+            {
+                return left.quality > right.quality;
+            });
+
+        std::vector<Detection> kept;
+        kept.reserve(detections.size());
+        std::vector<bool> suppressed(detections.size(), false);
+
+        for (std::size_t i = 0; i < detections.size(); ++i)
+        {
+            if (suppressed[i])
+                continue;
+
+            Detection fused = detections[i];
+            const float diam_i = compute_ring_diam(detections[i]);
+            double w_sum = detections[i].quality;
+            std::array<cv::Point2d, kKeypointCount> kp_acc{};
+            for (int k = 0; k < kKeypointCount; ++k)
+                kp_acc[k] = cv::Point2d(detections[i].keypoints[k].x, detections[i].keypoints[k].y) * w_sum;
+
+            for (std::size_t j = i + 1; j < detections.size(); ++j)
+            {
+                if (suppressed[j])
+                    continue;
+                const float diam_j = compute_ring_diam(detections[j]);
+                const float adapt_thr = std::max(12.0F, 0.45F * std::max(diam_i, diam_j));
+                const cv::Point2f delta = detections[i].center - detections[j].center;
+                if (delta.dot(delta) < adapt_thr * adapt_thr)
+                {
+                    suppressed[j] = true;
+                    if (detections[j].class_id == detections[i].class_id &&
+                        detections[j].quality >= 0.70F * detections[i].quality)
+                    {
+                        const double w = detections[j].quality;
+                        w_sum += w;
+                        for (int k = 0; k < kKeypointCount; ++k)
+                        {
+                            kp_acc[k].x += w * detections[j].keypoints[k].x;
+                            kp_acc[k].y += w * detections[j].keypoints[k].y;
+                        }
+                    }
+                }
+            }
+
+            if (w_sum > 0.0)
+            {
+                for (int k = 0; k < kKeypointCount; ++k)
+                {
+                    fused.keypoints[k] = cv::Point2f(
+                        static_cast<float>(kp_acc[k].x / w_sum),
+                        static_cast<float>(kp_acc[k].y / w_sum));
+                }
+                fused.center = 0.25F * (fused.keypoints[0] + fused.keypoints[1] +
+                                        fused.keypoints[3] + fused.keypoints[4]);
+            }
+            kept.emplace_back(std::move(fused));
+        }
+        return kept;
+    }
+
+    std::vector<Detection> filter_common_r_center(std::vector<Detection> kept) const
+    {
+        std::vector<float> rx, ry, diams;
+        for (const auto &d : kept)
+        {
+            if (d.confidence >= m_config.confidence_threshold && d.keypoint_confidences[2] >= 0.25F)
+            {
+                rx.push_back(d.keypoints[2].x);
+                ry.push_back(d.keypoints[2].y);
+                diams.push_back(compute_ring_diam(d));
+            }
+        }
+        if (rx.size() < 2)
+            return kept;
+
+        std::sort(rx.begin(), rx.end());
+        std::sort(ry.begin(), ry.end());
+        std::sort(diams.begin(), diams.end());
+        const cv::Point2f r_med(rx[rx.size() / 2], ry[ry.size() / 2]);
+        const float max_dist = 1.5F * std::max(20.0F, diams[diams.size() / 2]);
+
+        std::vector<Detection> out;
+        out.reserve(kept.size());
+        for (auto &d : kept)
+        {
+            if (d.keypoint_confidences[2] >= 0.25F &&
+                cv::norm(d.keypoints[2] - r_med) > max_dist)
+            {
+                continue;
+            }
+            out.emplace_back(std::move(d));
+        }
+        return out.empty() ? kept : out;
     }
 
     std::vector<Detection> center_distance_nms(std::vector<Detection> detections) const
@@ -713,6 +933,7 @@ private:
     int m_anchor_count = 0;
     int m_class_count = 0;
     bool m_output_is_nca = true;
+    bool m_enhanced = true;
 };
 
 NNDetector::NNDetector()
@@ -744,7 +965,9 @@ void NNDetector::process(const app::Context &context)
     {
         try
         {
-            const std::vector<Detection> detections = m_impl->infer(result.input_frame.img);
+            const std::vector<Detection> detections = m_impl->infer(
+                result.input_frame.img,
+                static_cast<int>(result.input_frame.ecs_data.my_color));
             result.nn_rune_infos = m_impl->convert_for_mode(detections, mode);
             m_impl->visualize(result.input_frame.img, detections, mode);
         }

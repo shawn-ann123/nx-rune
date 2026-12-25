@@ -152,6 +152,39 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
     }
 
     //判断是否出现大角度跳变(目标切换)
+    if (rune_target.vapf_direct_slot_switch)
+    {
+        double delta_phase = 0.0;
+        if (is_big_rune)
+        {
+            double t = function::timestampMinus(rune_target.capture_timestamp, m_rune_target.big_rune_motion_model.reference_timestamp) * 0.001;
+            const auto &motion_model = m_rune_target.big_rune_motion_model;
+            const double omega_t = motion_model.speed_angular_frequency * t;
+            const double predict_phase =
+                motion_model.phase_cos_coefficient * std::cos(omega_t) +
+                motion_model.phase_sin_coefficient * std::sin(omega_t) +
+                motion_model.phase_linear_velocity * t +
+                motion_model.phase_constant_offset_radians;
+            delta_phase = PRF::calculate_delta_phase<PRF::rad>(rune_target.phase, predict_phase);
+        }
+        else
+        {
+            delta_phase = PRF::calculate_delta_phase<PRF::rad>(rune_target.phase, m_rune_target.phase);
+        }
+        m_is_pending_target_switch = false;
+        if (std::fabs(delta_phase) > (double)decision_config["target_switch_threshold"])
+        {
+            m_built_time = rune_target.capture_timestamp;
+            m_rune_target = std::move(rune_target);
+            ++m_target_switch_seq;
+            reset_cooldown_for_target_switch();
+            reset_big_tracking_error_gate();
+            return;
+        }
+        m_rune_target = std::move(rune_target);
+        return;
+    }
+
     if (is_big_rune)
     {
         // 对于大符来说,可能会出现如下的情况：
@@ -382,6 +415,12 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
             m_send_data.is_enable_fire = false;
             m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::TargetDataStale);
         }
+        if (rune_target.has_vapf_uncertainty && !rune_target.vapf_fire_allowed)
+        {
+            // V-APF 预测不确定度概率环门控 + 10s观察期 + 槽位InFlight（与冷却逻辑与）
+            m_send_data.is_enable_fire = false;
+            m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::TrackingErrorNotConverging);
+        }
     }
 
     /* 
@@ -458,6 +497,15 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
 
         m_send_data.is_enable_fire = false;
     }
+
+    // 开火上升沿通知 5 槽位状态机标记当前槽位进入弹丸在飞 InFlight 状态
+    if (m_send_data.is_enable_fire && !m_prev_enable_fire && m_shot_fired_callback)
+    {
+        const double now_s =
+            static_cast<double>(function::to_nanoseconds_since_epoch(now)) * 1e-9;
+        m_shot_fired_callback(now_s, m_last_flight_time_s, rune_target.vapf_p_hit);
+    }
+    m_prev_enable_fire = m_send_data.is_enable_fire;
 
     return send_data_with_angle_offset();
 }
@@ -597,6 +645,7 @@ void RuneDecisionModule::solve_small_rune_ballistic(const RuneTarget &rune_targe
     m_send_data.is_enable_fire = true;
     m_send_data.ballistic_status = static_cast<uint8_t>(power_rune::BallisticSolveStatus::Solved);
     m_send_data.fire_block_reason = static_cast<uint8_t>(power_rune::FireBlockReason::None);
+    m_last_flight_time_s = param[0];
     m_send_data.yaw = param[1];
 
     //计算弹道补偿
@@ -802,6 +851,7 @@ void RuneDecisionModule::solve_big_rune_ballistic(const RuneTarget &rune_target,
             power_rune::FireBlockReason::TrackingErrorNotConverging);
     }
     m_send_data.ballistic_status = static_cast<uint8_t>(power_rune::BallisticSolveStatus::Solved);
+    m_last_flight_time_s = param[0];
     m_send_data.yaw = param[1];
 
     const double t_predict_from_ref = capture_to_reference_time_s + algorithmic_time + delay_time + param[0];

@@ -75,6 +75,65 @@ struct PnpCenterPublisher
 PowerRuneProcessor::PowerRuneProcessor(RuneDecisionModule &rune_decision_module)
     : m_rune_decision_module(rune_decision_module)
 {
+    const cv::FileNode vapf_node = J_POWER_RUNE.config_["vapf_fused"];
+    if (!vapf_node.empty() && vapf_node.isMap())
+    {
+        if (!vapf_node["enabled"].empty())
+            m_use_vapf_fused = static_cast<int>(vapf_node["enabled"]) != 0;
+        if (!vapf_node["r_arm_m"].empty())
+            m_vapf_geom_cfg.r_arm_m = static_cast<double>(vapf_node["r_arm_m"]);
+        if (!vapf_node["r_ring_m"].empty())
+            m_vapf_geom_cfg.r_ring_m = static_cast<double>(vapf_node["r_ring_m"]);
+        if (!vapf_node["z_r_offset_m"].empty())
+            m_vapf_geom_cfg.z_r_offset_m = static_cast<double>(vapf_node["z_r_offset_m"]);
+    }
+    m_wheel_slot_tracker.configure(m_vapf_geom_cfg);
+    m_rune_decision_module.set_shot_fired_callback(
+        [this](double t_fire_sec, double flight_time_s, double p_hit) {
+            m_wheel_slot_tracker.notify_shot_fired(t_fire_sec, flight_time_s, p_hit);
+        });
+    LOG(INFO) << "[PowerRuneProcessor] initialized; vapf_wheel_slot=" << (m_use_vapf_fused ? 1 : 0)
+              << " (traditional_vision=" << (m_use_vapf_fused ? "OFF" : "ON") << ")"
+              << ", r_arm_m=" << m_vapf_geom_cfg.r_arm_m
+              << ", r_ring_m=" << m_vapf_geom_cfg.r_ring_m
+              << ", z_r_offset_m=" << m_vapf_geom_cfg.z_r_offset_m;
+}
+
+void PowerRuneProcessor::process_vapf_fused(const power_rune::RuneInput &detect_input,
+                                            std::string &pnp_centers_out)
+{
+    for (const auto &info : detect_input.nn_rune_infos)
+    {
+        ++m_gate_stats.blades;
+        if (info.class_id != 0)
+            ++m_gate_stats.activated;
+        else
+            ++m_gate_stats.inactive_usable;
+    }
+
+    std::optional<RuneTarget> target_opt = m_wheel_slot_tracker.process(detect_input);
+    if (!target_opt.has_value())
+    {
+        ++m_gate_stats.filter_none;
+        return;
+    }
+
+    ++m_gate_stats.pieces_ok;
+    RuneTarget target = std::move(target_opt.value());
+
+    // 发布 PnP 中心给网页调参台（坐标已在 nx-rune car_frame FLU 下）
+    InactiveTargets inactive_viz;
+    inactive_viz.is_big_rune = detect_input.is_big_rune;
+    inactive_viz.is_vaild = true;
+    inactive_viz.rune_pieces.push_back({target.rune_center, target.armor_module_center});
+    pnp_centers_out = pnp_centers_json(inactive_viz, detect_input.tf_tree);
+
+    std::vector<RuneTarget> rune_targets;
+    rune_targets.push_back(std::move(target));
+
+    m_rune_decision_module.set_projection_context(detect_input.tf_tree);
+    m_rune_decision_module.update_decision_module(std::move(rune_targets));
+    ++m_gate_stats.decision;
 }
 
 void PowerRuneProcessor::flush_gate_stats()
@@ -162,6 +221,13 @@ void PowerRuneProcessor::process_power_rune(const power_rune::RuneInput &detect_
     {
         //没有网络结果，直接返回
         ++m_gate_stats.nn_empty;
+        return;
+    }
+
+    // 默认走融合链路：关闭传统视觉二值化/轮廓提取，直接用神经网络 5 关键点驱动 V-APF 平面锁 + MAP 相位预测
+    if (m_use_vapf_fused)
+    {
+        process_vapf_fused(detect_input, pnp_centers.json);
         return;
     }
 

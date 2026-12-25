@@ -6,6 +6,8 @@
 #include "PhaseMotionEstimator.hpp"
 #include "RuneDecisionModule.hpp"
 #include "power_rune_interface.hpp"
+#include "VapfWheelSlotTracker.hpp"
+#include "vapf_rune_pipeline.hpp"
 class PowerRuneProcessor
 {
 public:
@@ -46,6 +48,7 @@ private:
     };
     GateStats m_gate_stats;
     void flush_gate_stats();
+    void process_vapf_fused(const power_rune::RuneInput &detect_input, std::string &pnp_centers_out);
 
     RuneObservation convert2rune_observation(const power_rune::RuneInput &detect_input);//构建符链路的结构体
     RuneObservationRefiner m_rune_observation_refiner;
@@ -53,4 +56,9 @@ private:
     PhaseMotionEstimator m_phase_motion_estimator;
     RuneDecisionModule &m_rune_decision_module;
     std::vector<RuneTarget> m_debug_rune_targets;
+
+    // 融合解算器（浮点关键点 -> V-APF 平面锁 + 轮盘运动层 + 5槽位状态机(InFlight预切换) -> 深大决策/弹道）
+    bool m_use_vapf_fused = true;
+    vapf_rune::RuneGeometryConfig m_vapf_geom_cfg;
+    VapfWheelSlotTracker m_wheel_slot_tracker;
 };

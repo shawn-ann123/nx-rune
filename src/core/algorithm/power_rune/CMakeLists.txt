@@ -33,6 +33,7 @@ add_library(${lib_name}_lib SHARED ${power_rune_src})
 #头文件路径
 target_include_directories(${lib_name}_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/config)#自己的头文件
 target_include_directories(${lib_name}_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)#自己的头文件
+target_include_directories(${lib_name}_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../vapf_rune/include)#V-APF 融合解算器头文件
 target_include_directories(${lib_name}_lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/interface)
 
 target_include_directories(${lib_name}_lib PUBLIC ${EIGEN3_INCLUDE_DIRS})#Eigen头文件

@@ -1,5 +1,6 @@
 #pragma once
-#include<opencv2/opencv.hpp>
+#include <array>
+#include <opencv2/opencv.hpp>
 #include <vector>
 #include "time/time.hpp"
 #include "transform_tools/transform_tools.h"
@@ -41,6 +42,10 @@ struct RuneInput
     {
         cv::Point top, left, right, bottom, point_R;
         int class_id; // 0是未击打，1是已击打
+        float confidence = 1.0F;
+        std::array<cv::Point2f, 5> keypoints_f{}; // 0:top, 1:left, 2:R, 3:right, 4:bottom
+        std::array<float, 5> keypoint_confidences{1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+        bool has_float_keypoints = false;
     };
     std::vector<NNRuneInfo> nn_rune_infos;//符数据
 
