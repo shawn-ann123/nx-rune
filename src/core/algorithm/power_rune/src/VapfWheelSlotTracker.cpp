@@ -5,9 +5,12 @@
 #include "json.hpp"
 #include "vapf_arm_centerline.hpp"
 
+#include <glog/logging.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <vector>
 
@@ -44,6 +47,9 @@ void VapfWheelSlotTracker::reset_slots()
     m_slots = {};
     m_locked_slot = -1;
     m_last_switch_t = -1e9;
+    m_has_locked_obs = false;
+    m_last_locked_theta = 0.0;
+    m_last_locked_t = -1e9;
 }
 
 void VapfWheelSlotTracker::notify_shot_fired(double t_fire_sec, double flight_time_s, double p_hit_at_fire)
@@ -70,7 +76,13 @@ void VapfWheelSlotTracker::consume_pending_fire_events(double current_t_sec)
             m_has_pending_fire = false;
         }
     }
-    if (has_ev && m_locked_slot >= 0 && m_locked_slot < 5)
+    bool enable_in_flight = true;
+    const cv::FileNode in_flight_node = J_POWER_RUNE.config_["vapf_fused"]["enable_in_flight_switch"];
+    if (!in_flight_node.empty())
+    {
+        enable_in_flight = static_cast<int>(in_flight_node) != 0;
+    }
+    if (enable_in_flight && has_ev && m_locked_slot >= 0 && m_locked_slot < 5)
     {
         const double ref_t = (std::abs(fire_t - current_t_sec) <= 1.0) ? fire_t : current_t_sec;
         m_slots[m_locked_slot].in_flight_until_t = ref_t + flight_s + 0.15;
@@ -420,6 +432,9 @@ std::optional<RuneTarget> VapfWheelSlotTracker::process(const power_rune::RuneIn
     std::array<bool, 5> seen_lit{};
     std::array<bool, 5> seen_act{};
     std::array<double, 5> slot_conf{};
+    std::array<bool, 5> slot_has_obs{};
+    std::array<double, 5> slot_obs_w{};
+    std::array<double, 5> slot_obs_theta{};
 
     for (const auto &ob : obs_blades)
     {
@@ -441,6 +456,23 @@ std::optional<RuneTarget> VapfWheelSlotTracker::process(const power_rune::RuneIn
             {
                 seen_lit[best_k] = true;
                 slot_conf[best_k] = std::max(slot_conf[best_k], ob.conf);
+                const double w_ob = 1.0 / std::max(ob.sigma * ob.sigma, 1e-6);
+                const double ref_th = theta_ref + best_k * vapf_rune::kStep72;
+                const double unwrapped_th =
+                    ref_th + std::remainder(ob.theta - ref_th, 2.0 * vapf_rune::kPi);
+                if (!slot_has_obs[best_k])
+                {
+                    slot_obs_theta[best_k] = unwrapped_th;
+                    slot_obs_w[best_k] = w_ob;
+                    slot_has_obs[best_k] = true;
+                }
+                else
+                {
+                    const double w_tot = slot_obs_w[best_k] + w_ob;
+                    slot_obs_theta[best_k] =
+                        (slot_obs_w[best_k] * slot_obs_theta[best_k] + w_ob * unwrapped_th) / w_tot;
+                    slot_obs_w[best_k] = w_tot;
+                }
             }
             else
             {
@@ -449,25 +481,50 @@ std::optional<RuneTarget> VapfWheelSlotTracker::process(const power_rune::RuneIn
         }
     }
 
+    // 与帧率无关的时间消抖参数（避免高帧率 174fps 下几帧抖动触发乒乓切叶）
+    constexpr double kLitConfirmS = 0.030;      // 持续点亮 >= 30ms 才确认可打
+    constexpr double kActConfirmS = 0.040;      // 明确看到已激活状态 >= 40ms 快速灭灯切叶
+    constexpr double kUnlitTimeoutS = 0.140;    // 仅失检/遮挡时持续 >= 140ms 才判熄灭
+
+    // 切叶最小冷却时间：优先读 vapf_fused.min_switch_cooldown_s，否则跟随对应模式的 fire_cooldown_time
+    double min_switch_cooldown_s = m_is_big_rune ? 0.70 : 0.40;
+    const cv::FileNode dec_node =
+        J_POWER_RUNE.config_[m_is_big_rune ? "big_rune_decision_module" : "small_rune_decision_module"];
+    if (!dec_node.empty() && !dec_node["fire_cooldown_time"].empty())
+    {
+        min_switch_cooldown_s = std::max(0.15, static_cast<double>(dec_node["fire_cooldown_time"]));
+    }
+    const cv::FileNode vapf_sw_node = J_POWER_RUNE.config_["vapf_fused"]["min_switch_cooldown_s"];
+    if (!vapf_sw_node.empty())
+    {
+        min_switch_cooldown_s = std::max(0.15, static_cast<double>(vapf_sw_node));
+    }
+
     for (int k = 0; k < 5; ++k)
     {
         auto &sl = m_slots[k];
         if (seen_lit[k])
         {
+            if (sl.lit_streak == 0)
+                sl.first_lit_t = t_sec;
             sl.lit_streak++;
             sl.unlit_streak = 0;
+            sl.first_act_t = -1e9;
             sl.last_lit_t = t_sec;
             sl.last_conf = slot_conf[k];
-            if (sl.lit_streak >= (m_locked_slot < 0 ? 1 : 2))
+            if (m_locked_slot < 0 || (sl.lit_streak >= 2 && (t_sec - sl.first_lit_t) >= kLitConfirmS))
             {
                 sl.is_lit = true;
             }
         }
         else if (seen_act[k])
         {
+            if (sl.first_act_t < 0.0)
+                sl.first_act_t = t_sec;
             sl.lit_streak = 0;
+            sl.first_lit_t = -1e9;
             sl.unlit_streak += 2;
-            if (sl.unlit_streak >= 3)
+            if (sl.unlit_streak >= 3 && (t_sec - sl.first_act_t) >= kActConfirmS)
             {
                 sl.is_lit = false;
             }
@@ -475,8 +532,10 @@ std::optional<RuneTarget> VapfWheelSlotTracker::process(const power_rune::RuneIn
         else
         {
             sl.lit_streak = 0;
+            sl.first_lit_t = -1e9;
+            sl.first_act_t = -1e9;
             sl.unlit_streak++;
-            if (sl.unlit_streak >= 4 || (t_sec - sl.last_lit_t) > 0.35)
+            if (sl.unlit_streak >= 4 && (t_sec - sl.last_lit_t) >= kUnlitTimeoutS)
             {
                 sl.is_lit = false;
             }
@@ -491,8 +550,11 @@ std::optional<RuneTarget> VapfWheelSlotTracker::process(const power_rune::RuneIn
     };
 
     const int prev_locked_slot = m_locked_slot;
+    const bool switch_cooled_down = (prev_locked_slot < 0) ||
+                                    ((t_sec - m_last_switch_t) >= min_switch_cooldown_s) ||
+                                    ((t_sec - m_slots[prev_locked_slot].last_lit_t) >= 0.250);
     const int best_avail = select_best_available_slot(t_sec, pred_now.direction);
-    if (!is_slot_available(m_locked_slot))
+    if (!is_slot_available(m_locked_slot) && switch_cooled_down)
     {
         if (best_avail >= 0)
         {
@@ -519,11 +581,60 @@ std::optional<RuneTarget> VapfWheelSlotTracker::process(const power_rune::RuneIn
     }
     if (prev_locked_slot >= 0 && m_locked_slot != prev_locked_slot)
     {
+        LOG(INFO) << std::fixed << std::setprecision(3)
+                  << "[SW_SRC][Slot] " << prev_locked_slot << "->" << m_locked_slot
+                  << " since_last_sw=" << (t_sec - m_last_switch_t) << "s"
+                  << " prev_age=" << (t_sec - m_slots[prev_locked_slot].last_lit_t) << "s"
+                  << " prev_lit=" << m_slots[prev_locked_slot].is_lit
+                  << " prev_seen=" << seen_lit[prev_locked_slot]
+                  << " prev_act=" << seen_act[prev_locked_slot]
+                  << " theta_ref=" << theta_ref;
         m_last_switch_t = t_sec;
     }
 
     // 6) 输出 nx-rune 原生 FLU car_frame 下的 RuneTarget
-    const double slot_theta = theta_ref + m_locked_slot * vapf_rune::kStep72;
+    // 优先使用本帧锁定槽位的实测角度 ob.theta；
+    // 若本帧未匹配到该槽位（短暂遮挡/模型漂移），优先保持上一帧实测角度 m_last_locked_theta，
+    // 避免瞬时回退到存在拟合偏差的 model_slot_theta 造成 ±0.48 rad (110px) 抖动。
+    const double model_slot_theta = theta_ref + m_locked_slot * vapf_rune::kStep72;
+    const bool locked_changed = (prev_locked_slot != m_locked_slot);
+    double slot_theta = model_slot_theta;
+    if (slot_has_obs[m_locked_slot])
+    {
+        slot_theta = slot_obs_theta[m_locked_slot];
+        m_last_locked_theta = slot_theta;
+        m_last_locked_t = t_sec;
+        m_has_locked_obs = true;
+    }
+    else if (!locked_changed && m_has_locked_obs && (t_sec - m_last_locked_t) <= 0.25)
+    {
+        slot_theta = m_last_locked_theta;
+    }
+    else
+    {
+        m_has_locked_obs = false;
+    }
+
+    // 1 Hz 预测器误差诊断：对比模型当前角 model_slot_theta 与实测角 slot_theta
+    {
+        static auto pred_log_t = std::chrono::steady_clock::now();
+        const auto pnow = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(pnow - pred_log_t).count() >= 1.0)
+        {
+            pred_log_t = pnow;
+            const double fit_err = std::remainder(slot_theta - model_slot_theta, 2.0 * vapf_rune::kPi);
+            LOG(INFO) << std::fixed << std::setprecision(3)
+                      << "[PRED_CHK] n=" << n_samples
+                      << " span=" << t_span << "s"
+                      << " dir=" << pred_now.direction
+                      << " a=" << pred_now.est_a
+                      << " b=" << pred_now.est_b
+                      << " w=" << pred_now.est_w
+                      << " phi=" << pred_now.est_phi
+                      << " obs_hit=" << (slot_has_obs[m_locked_slot] ? 1 : 0)
+                      << " fit_err=" << fit_err << "rad(" << (fit_err * 180.0 / vapf_rune::kPi) << "deg)";
+        }
+    }
     const Eigen::Vector3d P_flu = m_plane_lock.planeCenterWorld();
     const Eigen::Vector3d n_flu = m_plane_lock.planeNormalWorld().normalized();
     const vapf_rune::PlaneBasis basis = vapf_rune::makePlaneBasis(n_flu);
@@ -555,7 +666,7 @@ std::optional<RuneTarget> VapfWheelSlotTracker::process(const power_rune::RuneIn
         const double phi_now = w * t_span + pred_now.est_phi;
         const double coef_A = -sign * (a / w) * std::cos(phi_now);
         const double coef_B = sign * (a / w) * std::sin(phi_now);
-        const double coef_b = sign * (2.090 - a);
+        const double coef_b = sign * pred_now.est_b;
         const double coef_C = slot_theta - coef_A;
 
         auto &mm = target.big_rune_motion_model;
@@ -603,7 +714,7 @@ std::optional<RuneTarget> VapfWheelSlotTracker::process(const power_rune::RuneIn
     }
     const bool observe_ready = (t_sec - m_obs_start_t) >= observe_time_s;
     const bool slot_not_in_flight = (t_sec >= m_slots[m_locked_slot].in_flight_until_t);
-    const bool switch_settled = (t_sec - m_last_switch_t) >= 0.15;
+    const bool switch_settled = (t_sec - m_last_switch_t) >= min_switch_cooldown_s;
 
     target.has_vapf_uncertainty = true;
     target.vapf_plane_locked = m_plane_locked;

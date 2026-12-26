@@ -109,6 +109,7 @@
   },
   "vapf_fused": {
     "enabled": 1,
+    "enable_in_flight_switch": 0,
     "r_arm_m": 0.7,
     "r_ring_m": 0.15,
     "z_r_offset_m": 0.0

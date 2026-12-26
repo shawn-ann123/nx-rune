@@ -20,7 +20,8 @@ public:
 
     [[nodiscard]] static bool sdk_available();
     bool open(int device_index, int width, int height, double fps,
-              double exposure_ms, double gain);
+              double exposure_ms, double gain, bool flip_180 = false);
+    [[nodiscard]] bool hw_flip_enabled() const;
     bool read(cv::Mat &image, timetool::Timestamp &timestamp,
               std::chrono::milliseconds timeout);
     void close();

@@ -131,6 +131,7 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         m_is_valid = true;
         m_is_pending_target_switch = false;
         ++m_target_switch_seq;
+        LOG(INFO) << "[SW_SRC][Dec] init/mode seq=" << m_target_switch_seq;
         reset_cooldown();
         reset_big_tracking_error_gate();
         //首次出现/超时后重捕：跟踪尚未稳定，按重捕稳定冷却等待再开火。
@@ -146,6 +147,8 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         m_rune_target = std::move(rune_target);
         m_is_pending_target_switch = false;
         ++m_target_switch_seq;
+        LOG(INFO) << "[SW_SRC][Dec] max_life_time seq=" << m_target_switch_seq
+                  << " interval=" << time_interval;
         reset_cooldown();
         reset_big_tracking_error_gate();
         return;
@@ -174,9 +177,16 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         m_is_pending_target_switch = false;
         if (std::fabs(delta_phase) > (double)decision_config["target_switch_threshold"])
         {
+            const double new_phase = rune_target.phase;
+            const double old_phase = m_rune_target.phase;
             m_built_time = rune_target.capture_timestamp;
             m_rune_target = std::move(rune_target);
             ++m_target_switch_seq;
+            LOG(INFO) << std::fixed << std::setprecision(3)
+                      << "[SW_SRC][Dec] vapf_direct seq=" << m_target_switch_seq
+                      << " dphase=" << delta_phase
+                      << " new_phase=" << new_phase
+                      << " old_phase=" << old_phase;
             reset_cooldown_for_target_switch();
             reset_big_tracking_error_gate();
             return;
@@ -264,9 +274,16 @@ void RuneDecisionModule::update_decision_module(std::vector<RuneTarget> &&rune_t
         double delta_phase = PRF::calculate_delta_phase<PRF::rad>(rune_target.phase, m_rune_target.phase);
         if (std::fabs(delta_phase) > (double)decision_config["target_switch_threshold"])
         {
+            const double new_phase = rune_target.phase;
+            const double old_phase = m_rune_target.phase;
             m_built_time = rune_target.capture_timestamp;
             m_rune_target = std::move(rune_target);
             ++m_target_switch_seq;
+            LOG(INFO) << std::fixed << std::setprecision(3)
+                      << "[SW_SRC][Dec] small_rune seq=" << m_target_switch_seq
+                      << " dphase=" << delta_phase
+                      << " new_phase=" << new_phase
+                      << " old_phase=" << old_phase;
             reset_cooldown_for_target_switch();
             return;
         }
@@ -389,6 +406,7 @@ power_rune::RuneSendData RuneDecisionModule::get_send_data(bool is_big_rune)
         apply_reacquire_cooldown(is_big_rune);
         std::lock_guard<std::mutex> lock(m_data_mutex);
         ++m_target_switch_seq;
+        LOG(INFO) << "[SW_SRC][Dec] reacquire seq=" << m_target_switch_seq;
         target_switch_seq = m_target_switch_seq;
         reset_big_tracking_error_gate();
     }

@@ -128,6 +128,60 @@ void PowerRuneProcessor::process_vapf_fused(const power_rune::RuneInput &detect_
     inactive_viz.rune_pieces.push_back({target.rune_center, target.armor_module_center});
     pnp_centers_out = pnp_centers_json(inactive_viz, detect_input.tf_tree);
 
+    // 1 Hz 重投影对齐诊断：直接对比 PnP 投影像素 vs 神经网络检测关键点像素
+    {
+        static auto pnp_win = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - pnp_win).count() >= 1.0 &&
+            !detect_input.nn_rune_infos.empty())
+        {
+            pnp_win = now;
+            const transform_tools::TF cam_from_car =
+                detect_input.tf_tree.calculate_relative_TF(camera_frame, car_frame);
+            const Eigen::Matrix3d Rc = cam_from_car.get_rotation();
+            const Eigen::Vector3d tc = cam_from_car.get_offset() * 0.001;
+            auto proj_px = [&](const Eigen::Vector3d &pw) -> cv::Point2d {
+                const Eigen::Vector3d pc = Rc * pw + tc;
+                if (pc.z() <= 1e-6) return {-1.0, -1.0};
+                std::vector<cv::Point3d> obj{{pc.x(), pc.y(), pc.z()}};
+                std::vector<cv::Point2d> img;
+                cv::projectPoints(obj, cv::Vec3d::all(0.0), cv::Vec3d::all(0.0), CAM, DIS, img);
+                return img.empty() ? cv::Point2d(-1.0, -1.0) : img.front();
+            };
+            const cv::Point2d r_pnp = proj_px(target.rune_center);
+            const cv::Point2d a_pnp = proj_px(target.armor_module_center);
+            double best_da = 1e9;
+            cv::Point2d best_nn_a(0.0, 0.0), best_nn_r(0.0, 0.0);
+            for (const auto &inf : detect_input.nn_rune_infos)
+            {
+                const cv::Point2d nn_a(
+                    0.25 * (inf.top.x + inf.left.x + inf.right.x + inf.bottom.x),
+                    0.25 * (inf.top.y + inf.left.y + inf.right.y + inf.bottom.y));
+                const double da = cv::norm(a_pnp - nn_a);
+                if (da < best_da)
+                {
+                    best_da = da;
+                    best_nn_a = nn_a;
+                    best_nn_r = cv::Point2d(inf.point_R.x, inf.point_R.y);
+                }
+            }
+            const double dr = cv::norm(r_pnp - best_nn_r);
+            LOG(INFO) << std::fixed << std::setprecision(1)
+                      << "[PNP_CHK] locked=" << target.vapf_plane_locked
+                      << " phase=" << std::setprecision(3) << target.phase
+                      << std::setprecision(1)
+                      << " R_pnp=(" << r_pnp.x << "," << r_pnp.y << ")"
+                      << " R_nn=(" << best_nn_r.x << "," << best_nn_r.y << ")"
+                      << " dR=" << dr << "px"
+                      << " A_pnp=(" << a_pnp.x << "," << a_pnp.y << ")"
+                      << " A_nn=(" << best_nn_a.x << "," << best_nn_a.y << ")"
+                      << " dA=" << best_da << "px"
+                      << " R_car=(" << std::setprecision(2)
+                      << target.rune_center.x() << "," << target.rune_center.y() << ","
+                      << target.rune_center.z() << ")m";
+        }
+    }
+
     std::vector<RuneTarget> rune_targets;
     rune_targets.push_back(std::move(target));
 

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -29,6 +31,26 @@
 #include <cuda_runtime_api.h>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+
+#ifndef RP_HAS_CUDA_PREPROCESS
+#define RP_HAS_CUDA_PREPROCESS 0
+#endif
+
+#if RP_HAS_CUDA_PREPROCESS
+extern "C" cudaError_t launch_letterbox_bgr_to_rgb_chw(
+    const std::uint8_t *src_device,
+    int src_w,
+    int src_h,
+    int src_step_bytes,
+    float *dst_device,
+    int dst_w,
+    int dst_h,
+    int pad_x,
+    int pad_y,
+    int resized_w,
+    int resized_h,
+    cudaStream_t stream);
+#endif
 
 namespace
 {
@@ -235,10 +257,16 @@ public:
     {
         if (m_stream != nullptr)
             cudaStreamSynchronize(m_stream);
+        if (m_device_src != nullptr)
+            cudaFree(m_device_src);
         if (m_device_output != nullptr)
             cudaFree(m_device_output);
         if (m_device_input != nullptr)
             cudaFree(m_device_input);
+        if (m_host_input != nullptr)
+            cudaFreeHost(m_host_input);
+        if (m_host_output != nullptr)
+            cudaFreeHost(m_host_output);
         if (m_stream != nullptr)
             cudaStreamDestroy(m_stream);
     }
@@ -314,11 +342,19 @@ public:
         }
         m_class_count = 3;
 
-        m_host_input.resize(element_count(input_shape));
-        m_host_output.resize(element_count(output_shape));
+        m_host_input_count = element_count(input_shape);
+        m_host_output_count = element_count(output_shape);
         check_cuda(cudaStreamCreate(&m_stream), "cudaStreamCreate");
-        check_cuda(cudaMalloc(&m_device_input, m_host_input.size() * sizeof(float)), "cudaMalloc(input)");
-        check_cuda(cudaMalloc(&m_device_output, m_host_output.size() * sizeof(float)), "cudaMalloc(output)");
+        check_cuda(cudaHostAlloc(reinterpret_cast<void **>(&m_host_input),
+                                 m_host_input_count * sizeof(float),
+                                 cudaHostAllocDefault),
+                   "cudaHostAlloc(input)");
+        check_cuda(cudaHostAlloc(reinterpret_cast<void **>(&m_host_output),
+                                 m_host_output_count * sizeof(float),
+                                 cudaHostAllocDefault),
+                   "cudaHostAlloc(output)");
+        check_cuda(cudaMalloc(&m_device_input, m_host_input_count * sizeof(float)), "cudaMalloc(input)");
+        check_cuda(cudaMalloc(&m_device_output, m_host_output_count * sizeof(float)), "cudaMalloc(output)");
         if (!m_context->setTensorAddress(m_input_name.c_str(), m_device_input) ||
             !m_context->setTensorAddress(m_output_name.c_str(), m_device_output))
             throw std::runtime_error("failed to bind TensorRT tensor addresses");
@@ -328,6 +364,16 @@ public:
         {
             m_enhanced = false;
         }
+#if RP_HAS_CUDA_PREPROCESS
+        m_use_cuda_preprocess = true;
+        if (const char *cp = std::getenv("NN_DETECTOR_CUDA_PREPROCESS");
+            cp != nullptr && std::string_view(cp) == "0")
+        {
+            m_use_cuda_preprocess = false;
+        }
+#else
+        m_use_cuda_preprocess = false;
+#endif
         LOG(INFO) << "[NNDetector] initialized CUDA/TensorRT rune model; model=" << m_config.model_path
                   << ", engine_cache=" << m_config.engine_cache_path
                   << ", fp16=" << (m_config.fp16 ? "requested" : "disabled")
@@ -338,48 +384,147 @@ public:
                   << ", kconf=" << m_config.keypoint_confidence_threshold
                   << ", nms=" << m_config.nms_distance
                   << ", min_valid_kpts=" << m_config.minimum_valid_keypoints
-                  << ", enhanced=" << (m_enhanced ? 1 : 0);
+                  << ", enhanced=" << (m_enhanced ? 1 : 0)
+                  << ", cuda_preprocess=" << (m_use_cuda_preprocess ? 1 : 0)
+                  << ", pinned_io=1";
     }
 
     std::vector<Detection> infer(const cv::Mat &source, int my_color = -1)
     {
+        using Clock = std::chrono::steady_clock;
+        static auto win_start = Clock::now();
+        static double sum_lb = 0.0, sum_pack = 0.0, sum_trt = 0.0, sum_post = 0.0, sum_tot = 0.0;
+        static double max_lb = 0.0, max_pack = 0.0, max_trt = 0.0, max_post = 0.0, max_tot = 0.0;
+        static int count = 0;
+
+        const auto t0 = Clock::now();
         const cv::Mat bgr = normalize_input(source);
-        LetterboxResult letterbox = preprocess_letterbox(bgr);
-        if (!letterbox.image.isContinuous())
-            letterbox.image = letterbox.image.clone();
+        LetterboxResult letterbox;
+        std::chrono::steady_clock::time_point t1 = t0;
+        std::chrono::steady_clock::time_point t2 = t0;
 
-        // Preserve the trained model's preprocessing contract exactly: BGR u8 NHWC
-        // becomes RGB float32 NCHW in [0,1].
-        const std::size_t plane_size = static_cast<std::size_t>(m_input_width) * m_input_height;
-        for (int y = 0; y < m_input_height; ++y)
+#if RP_HAS_CUDA_PREPROCESS
+        if (m_use_cuda_preprocess)
         {
-            const cv::Vec3b *row = letterbox.image.ptr<cv::Vec3b>(y);
-            for (int x = 0; x < m_input_width; ++x)
-            {
-                const std::size_t pixel = static_cast<std::size_t>(y) * m_input_width + x;
-                m_host_input[pixel] = static_cast<float>(row[x][2]) / 255.0F;
-                m_host_input[plane_size + pixel] = static_cast<float>(row[x][1]) / 255.0F;
-                m_host_input[2 * plane_size + pixel] = static_cast<float>(row[x][0]) / 255.0F;
-            }
-        }
+            letterbox.scale = std::min(
+                static_cast<float>(m_input_width) / static_cast<float>(bgr.cols),
+                static_cast<float>(m_input_height) / static_cast<float>(bgr.rows));
+            const int resized_width = static_cast<int>(std::round(bgr.cols * letterbox.scale));
+            const int resized_height = static_cast<int>(std::round(bgr.rows * letterbox.scale));
+            letterbox.padding_x = (m_input_width - resized_width) / 2;
+            letterbox.padding_y = (m_input_height - resized_height) / 2;
 
-        check_cuda(cudaMemcpyAsync(m_device_input,
-                                   m_host_input.data(),
-                                   m_host_input.size() * sizeof(float),
-                                   cudaMemcpyHostToDevice,
-                                   m_stream),
-                   "cudaMemcpyAsync(input)");
+            const std::size_t row_bytes = static_cast<std::size_t>(bgr.cols) * 3U;
+            const std::size_t needed_bytes = row_bytes * static_cast<std::size_t>(bgr.rows);
+            if (needed_bytes > m_device_src_bytes)
+            {
+                if (m_device_src != nullptr)
+                    check_cuda(cudaFree(m_device_src), "cudaFree(src)");
+                check_cuda(cudaMalloc(reinterpret_cast<void **>(&m_device_src), needed_bytes),
+                           "cudaMalloc(src)");
+                m_device_src_bytes = needed_bytes;
+            }
+            t1 = Clock::now();
+            t2 = t1;
+
+            check_cuda(cudaMemcpy2DAsync(m_device_src,
+                                         row_bytes,
+                                         bgr.data,
+                                         bgr.step,
+                                         row_bytes,
+                                         static_cast<std::size_t>(bgr.rows),
+                                         cudaMemcpyHostToDevice,
+                                         m_stream),
+                       "cudaMemcpy2DAsync(src)");
+            check_cuda(launch_letterbox_bgr_to_rgb_chw(
+                           m_device_src,
+                           bgr.cols,
+                           bgr.rows,
+                           static_cast<int>(row_bytes),
+                           static_cast<float *>(m_device_input),
+                           m_input_width,
+                           m_input_height,
+                           letterbox.padding_x,
+                           letterbox.padding_y,
+                           resized_width,
+                           resized_height,
+                           m_stream),
+                       "launch_letterbox_bgr_to_rgb_chw");
+        }
+        else
+#endif
+        {
+            letterbox = preprocess_letterbox(bgr);
+            if (!letterbox.image.isContinuous())
+                letterbox.image = letterbox.image.clone();
+            t1 = Clock::now();
+
+            // Preserve the trained model's preprocessing contract exactly: BGR u8 NHWC
+            // becomes RGB float32 NCHW in [0,1].
+            const std::size_t plane_size = static_cast<std::size_t>(m_input_width) * m_input_height;
+            for (int y = 0; y < m_input_height; ++y)
+            {
+                const cv::Vec3b *row = letterbox.image.ptr<cv::Vec3b>(y);
+                for (int x = 0; x < m_input_width; ++x)
+                {
+                    const std::size_t pixel = static_cast<std::size_t>(y) * m_input_width + x;
+                    m_host_input[pixel] = static_cast<float>(row[x][2]) / 255.0F;
+                    m_host_input[plane_size + pixel] = static_cast<float>(row[x][1]) / 255.0F;
+                    m_host_input[2 * plane_size + pixel] = static_cast<float>(row[x][0]) / 255.0F;
+                }
+            }
+            t2 = Clock::now();
+
+            check_cuda(cudaMemcpyAsync(m_device_input,
+                                       m_host_input,
+                                       m_host_input_count * sizeof(float),
+                                       cudaMemcpyHostToDevice,
+                                       m_stream),
+                       "cudaMemcpyAsync(input)");
+        }
         if (!m_context->enqueueV3(m_stream))
             throw std::runtime_error("TensorRT enqueueV3 failed");
-        check_cuda(cudaMemcpyAsync(m_host_output.data(),
+        check_cuda(cudaMemcpyAsync(m_host_output,
                                    m_device_output,
-                                   m_host_output.size() * sizeof(float),
+                                   m_host_output_count * sizeof(float),
                                    cudaMemcpyDeviceToHost,
                                    m_stream),
                    "cudaMemcpyAsync(output)");
         check_cuda(cudaStreamSynchronize(m_stream), "cudaStreamSynchronize");
+        const auto t3 = Clock::now();
 
-        return postprocess(letterbox, bgr, my_color);
+        std::vector<Detection> detections = postprocess(letterbox, bgr, my_color);
+        const auto t4 = Clock::now();
+
+        const double lb_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double pack_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        const double trt_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+        const double post_ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
+        const double tot_ms = std::chrono::duration<double, std::milli>(t4 - t0).count();
+        sum_lb += lb_ms; max_lb = std::max(max_lb, lb_ms);
+        sum_pack += pack_ms; max_pack = std::max(max_pack, pack_ms);
+        sum_trt += trt_ms; max_trt = std::max(max_trt, trt_ms);
+        sum_post += post_ms; max_post = std::max(max_post, post_ms);
+        sum_tot += tot_ms; max_tot = std::max(max_tot, tot_ms);
+        ++count;
+
+        const double win_s = std::chrono::duration<double>(t4 - win_start).count();
+        if (win_s >= 1.0 && count > 0)
+        {
+            LOG(INFO) << std::fixed << std::setprecision(2)
+                      << "[PROF][NNDet] fps=" << (static_cast<double>(count) / win_s)
+                      << " letterbox=" << (sum_lb / count) << "/" << max_lb << "ms"
+                      << " hwc2chw=" << (sum_pack / count) << "/" << max_pack << "ms"
+                      << " trt_sync=" << (sum_trt / count) << "/" << max_trt << "ms"
+                      << " post=" << (sum_post / count) << "/" << max_post << "ms"
+                      << " total=" << (sum_tot / count) << "/" << max_tot << "ms"
+                      << " dets=" << detections.size();
+            win_start = t4;
+            sum_lb = sum_pack = sum_trt = sum_post = sum_tot = 0.0;
+            max_lb = max_pack = max_trt = max_post = max_tot = 0.0;
+            count = 0;
+        }
+        return detections;
     }
 
     std::vector<NNRuneInfo> convert_for_mode(const std::vector<Detection> &detections, AimMode mode) const
@@ -676,7 +821,7 @@ private:
     {
         const int original_width = bgr.cols;
         const int original_height = bgr.rows;
-        const float *const output = m_host_output.data();
+        const float *const output = m_host_output;
 
         const auto value_at = [this, output](int channel, int anchor)
         {
@@ -756,7 +901,10 @@ private:
                                     ? (valid_keypoints >= m_config.minimum_valid_keypoints || valid_ring_kpts == 4)
                                     : (valid_keypoints >= m_config.minimum_valid_keypoints);
             if (!kpt_ok || valid_keypoints == 0)
+            {
+                ++m_drop_kpt;
                 continue;
+            }
 
             const float mean_keypoint_confidence =
                 keypoint_confidence_sum / static_cast<float>(valid_keypoints);
@@ -767,9 +915,15 @@ private:
             if (m_enhanced)
             {
                 if (!check_2d_geometry(detection))
+                {
+                    ++m_drop_geom;
                     continue;
+                }
                 if (!check_color_sample(bgr, detection, my_color))
+                {
+                    ++m_drop_color;
                     continue;
+                }
             }
             detections.emplace_back(std::move(detection));
         }
@@ -916,6 +1070,79 @@ private:
         return kept;
     }
 
+public:
+    void record_det_stats(std::size_t raw_count, const std::vector<NNRuneInfo> &kept)
+    {
+        using Clock = std::chrono::steady_clock;
+        const auto now = Clock::now();
+        if (m_det_win_start.time_since_epoch().count() == 0)
+            m_det_win_start = now;
+
+        const std::size_t n = kept.size();
+        ++m_det_frames;
+        if (n > 0) ++m_det_hit_frames;
+        if (n == 0) ++m_det_hist[0];
+        else if (n == 1) ++m_det_hist[1];
+        else if (n == 2) ++m_det_hist[2];
+        else ++m_det_hist[3];
+
+        m_det_total += n;
+        if (raw_count > n) m_det_mode_drop += (raw_count - n);
+        m_det_min = std::min(m_det_min, n);
+        m_det_max = std::max(m_det_max, n);
+
+        for (const NNRuneInfo &r : kept)
+        {
+            if (r.class_id == 0) ++m_det_inactive;
+            else ++m_det_activated;
+            m_det_conf_sum += r.confidence;
+            m_det_conf_min = std::min(m_det_conf_min, r.confidence);
+            ++m_det_conf_cnt;
+        }
+
+        const double win_s = std::chrono::duration<double>(now - m_det_win_start).count();
+        if (win_s >= 1.0 && m_det_frames > 0)
+        {
+            const double hit_rate = 100.0 * static_cast<double>(m_det_hit_frames) /
+                                    static_cast<double>(m_det_frames);
+            const double avg_dets = static_cast<double>(m_det_total) /
+                                    static_cast<double>(m_det_frames);
+            const double avg_conf = m_det_conf_cnt > 0
+                                        ? (m_det_conf_sum / static_cast<double>(m_det_conf_cnt))
+                                        : 0.0;
+            const float min_conf = m_det_conf_cnt > 0 ? m_det_conf_min : 0.0F;
+            LOG(INFO) << std::fixed << std::setprecision(2)
+                      << "[DET] frames=" << m_det_frames
+                      << " hit_rate=" << hit_rate << "%"
+                      << " avg_dets=" << avg_dets
+                      << " min/max=" << m_det_min << "/" << m_det_max
+                      << " hist(0/1/2/3+)=" << m_det_hist[0] << "/" << m_det_hist[1]
+                      << "/" << m_det_hist[2] << "/" << m_det_hist[3]
+                      << " cls(inact/act)=" << m_det_inactive << "/" << m_det_activated
+                      << " conf(avg/min)=" << avg_conf << "/" << min_conf
+                      << " drop(kpt/geom/color/mode)=" << m_drop_kpt
+                      << "/" << m_drop_geom << "/" << m_drop_color << "/" << m_det_mode_drop;
+
+            m_det_win_start = now;
+            m_det_frames = 0;
+            m_det_hit_frames = 0;
+            m_det_hist.fill(0);
+            m_det_total = 0;
+            m_det_mode_drop = 0;
+            m_det_min = std::numeric_limits<std::size_t>::max();
+            m_det_max = 0;
+            m_det_inactive = 0;
+            m_det_activated = 0;
+            m_det_conf_sum = 0.0;
+            m_det_conf_min = 1.0F;
+            m_det_conf_cnt = 0;
+            m_drop_kpt = 0;
+            m_drop_geom = 0;
+            m_drop_color = 0;
+        }
+    }
+
+private:
     DetectorConfig m_config;
     std::unique_ptr<nvinfer1::IRuntime> m_runtime;
     std::unique_ptr<nvinfer1::ICudaEngine> m_engine;
@@ -925,8 +1152,12 @@ private:
     cudaStream_t m_stream = nullptr;
     void *m_device_input = nullptr;
     void *m_device_output = nullptr;
-    std::vector<float> m_host_input;
-    std::vector<float> m_host_output;
+    std::uint8_t *m_device_src = nullptr;
+    std::size_t m_device_src_bytes = 0;
+    float *m_host_input = nullptr;
+    float *m_host_output = nullptr;
+    std::size_t m_host_input_count = 0;
+    std::size_t m_host_output_count = 0;
     int m_input_width = 0;
     int m_input_height = 0;
     int m_output_channels = 0;
@@ -934,6 +1165,24 @@ private:
     int m_class_count = 0;
     bool m_output_is_nca = true;
     bool m_enhanced = true;
+    bool m_use_cuda_preprocess = false;
+
+    std::chrono::steady_clock::time_point m_det_win_start{};
+    std::size_t m_det_frames = 0;
+    std::size_t m_det_hit_frames = 0;
+    std::array<std::size_t, 4> m_det_hist{};
+    std::size_t m_det_total = 0;
+    std::size_t m_det_mode_drop = 0;
+    std::size_t m_det_min = std::numeric_limits<std::size_t>::max();
+    std::size_t m_det_max = 0;
+    std::size_t m_det_inactive = 0;
+    std::size_t m_det_activated = 0;
+    double m_det_conf_sum = 0.0;
+    float m_det_conf_min = 1.0F;
+    std::size_t m_det_conf_cnt = 0;
+    std::size_t m_drop_kpt = 0;
+    std::size_t m_drop_geom = 0;
+    std::size_t m_drop_color = 0;
 };
 
 NNDetector::NNDetector()
@@ -969,6 +1218,7 @@ void NNDetector::process(const app::Context &context)
                 result.input_frame.img,
                 static_cast<int>(result.input_frame.ecs_data.my_color));
             result.nn_rune_infos = m_impl->convert_for_mode(detections, mode);
+            m_impl->record_det_stats(detections.size(), result.nn_rune_infos);
             m_impl->visualize(result.input_frame.img, detections, mode);
         }
         catch (const std::exception &error)

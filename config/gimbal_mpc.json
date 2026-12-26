@@ -1,6 +1,6 @@
 {
   "gimbal_mpc": {
-    "enabled": 1,
+    "enabled": 0,
     "dt_s": 0.01,
     "yaw": {
       "enabled": 1,

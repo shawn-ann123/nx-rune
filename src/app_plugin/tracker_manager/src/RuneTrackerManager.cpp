@@ -1,6 +1,9 @@
 #include "RuneTrackerManager.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <iomanip>
 #include <stdexcept>
 #include <utility>
 
@@ -130,13 +133,22 @@ void RuneTrackerManager::update_tf_tree(const ECSData &ecs_data)
 
 void RuneTrackerManager::process(const app::Context &context)
 {
+    using Clock = std::chrono::steady_clock;
+    static auto win_start = Clock::now();
+    static double sum_wait = 0.0, sum_tf = 0.0, sum_rune = 0.0, sum_ovl = 0.0, sum_tot = 0.0;
+    static double max_wait = 0.0, max_tf = 0.0, max_rune = 0.0, max_ovl = 0.0, max_tot = 0.0;
+    static int count = 0;
+
     initialize_endpoints(context);
     if (!m_tf_initialized)
         initialize_tf_tree();
 
+    const auto t0 = Clock::now();
     InputFrameWithNNResults frame = m_input->wait_pop();
+    const auto t1 = Clock::now();
     const ECSData &ecs_data = frame.input_frame.ecs_data;
     update_tf_tree(ecs_data);
+    const auto t2 = Clock::now();
 
     const bool is_rune_mode =
         ecs_data.mode == AimMode::SmallRune || ecs_data.mode == AimMode::BigRune;
@@ -169,6 +181,7 @@ void RuneTrackerManager::process(const app::Context &context)
 
         power_rune::process_power_rune(rune_input);
     }
+    const auto t3 = Clock::now();
 
     cv::Mat overlay = frame.input_frame.img.clone();
     for (const NNRuneInfo &detection : frame.nn_rune_infos)
@@ -183,6 +196,7 @@ void RuneTrackerManager::process(const app::Context &context)
         }
         cv::circle(overlay, detection.point_R, 5, cv::Scalar(0, 0, 255), -1, cv::LINE_AA);
     }
+    const auto t4 = Clock::now();
 
     TrackResult result{};
     result.outpost.armor_state.setZero();
@@ -193,6 +207,35 @@ void RuneTrackerManager::process(const app::Context &context)
     result.tf_tree = m_tf_tree;
     result.mode = ecs_data.mode;
     m_output->push(std::move(result));
+    const auto t5 = Clock::now();
+
+    const double wait_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double tf_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    const double rune_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    const double ovl_ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
+    const double tot_ms = std::chrono::duration<double, std::milli>(t5 - t1).count();
+    sum_wait += wait_ms; max_wait = std::max(max_wait, wait_ms);
+    sum_tf += tf_ms; max_tf = std::max(max_tf, tf_ms);
+    sum_rune += rune_ms; max_rune = std::max(max_rune, rune_ms);
+    sum_ovl += ovl_ms; max_ovl = std::max(max_ovl, ovl_ms);
+    sum_tot += tot_ms; max_tot = std::max(max_tot, tot_ms);
+    ++count;
+
+    const double win_s = std::chrono::duration<double>(t5 - win_start).count();
+    if (win_s >= 1.0 && count > 0)
+    {
+        LOG(INFO) << std::fixed << std::setprecision(2)
+                  << "[PROF][Tracker] fps=" << (static_cast<double>(count) / win_s)
+                  << " wait=" << (sum_wait / count) << "/" << max_wait << "ms"
+                  << " tf=" << (sum_tf / count) << "/" << max_tf << "ms"
+                  << " power_rune=" << (sum_rune / count) << "/" << max_rune << "ms"
+                  << " overlay=" << (sum_ovl / count) << "/" << max_ovl << "ms"
+                  << " total=" << (sum_tot / count) << "/" << max_tot << "ms";
+        win_start = t5;
+        sum_wait = sum_tf = sum_rune = sum_ovl = sum_tot = 0.0;
+        max_wait = max_tf = max_rune = max_ovl = max_tot = 0.0;
+        count = 0;
+    }
 }
 
 } // namespace app_plugin

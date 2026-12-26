@@ -1,5 +1,6 @@
 #include "RunePlannerControl.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -124,12 +125,21 @@ void RunePlannerControl::publish_status(const FireResult &result) const
 
 void RunePlannerControl::process(const app::Context &context)
 {
+    using Clock = std::chrono::steady_clock;
+    static auto win_start = Clock::now();
+    static double sum_wecs = 0.0, sum_wtrk = 0.0, sum_data = 0.0, sum_csv = 0.0, sum_tot = 0.0;
+    static double max_wecs = 0.0, max_wtrk = 0.0, max_data = 0.0, max_csv = 0.0, max_tot = 0.0;
+    static int count = 0;
+
     if (!m_initialized)
         initialize(context);
 
     // 严格保持参考流程：先等待最新 ECS，再等待本轮 TrackResult。
+    const auto t0 = Clock::now();
     m_latest_ecs = *m_ecs_input->wait_next();
+    const auto t1 = Clock::now();
     const TrackResult track = m_track_input->wait_pop();
+    const auto t2 = Clock::now();
 
     FireResult result;
     result.mode = m_latest_ecs->mode;
@@ -172,6 +182,158 @@ void RunePlannerControl::process(const app::Context &context)
             result.yaw = transform_tools::Angle::from_rad(rune_data.yaw).to_degree();
             result.pitch = transform_tools::Angle::from_rad(rune_data.pitch).to_degree();
         }
+
+        // 目标跳变监测：区分正常切叶(target_switch_seq 变化)与异常单帧跳变(>2°)。
+        {
+            static auto jump_win_start = Clock::now();
+            static bool prev_found = false;
+            static double prev_yaw = 0.0, prev_pitch = 0.0;
+            static std::uint64_t prev_seq = 0;
+            static Clock::time_point prev_t{};
+            static bool prev_has_px = false;
+            static double prev_px = 0.0, prev_py = 0.0;
+
+            static std::size_t j_found = 0, j_drops = 0, j_switches = 0, j_unexpected = 0;
+            static std::size_t j_pairs = 0;
+            static double j_sum_dy = 0.0, j_max_dy = 0.0;
+            static double j_sum_dp = 0.0, j_max_dp = 0.0;
+            static double j_max_sw = 0.0;
+            static double j_max_px = 0.0;
+            static std::size_t j_px_pairs = 0;
+            static double j_sum_px = 0.0;
+
+            const auto j_now = Clock::now();
+            const bool cur_has_px = rune_data.has_current_pixel != 0;
+            constexpr double kUnexpectedJumpDeg = 2.0;
+
+            if (result.is_find_buff)
+            {
+                ++j_found;
+                if (prev_found && std::isfinite(result.yaw) && std::isfinite(result.pitch))
+                {
+                    const double dy = std::abs(wrap_180(result.yaw - prev_yaw));
+                    const double dp = std::abs(result.pitch - prev_pitch);
+                    const double mag = std::hypot(dy, dp);
+                    const double dt_ms = std::chrono::duration<double, std::milli>(j_now - prev_t).count();
+                    const bool switched = (result.target_switch_seq != prev_seq);
+                    double dpx = 0.0;
+                    const bool valid_px = prev_has_px && cur_has_px;
+                    if (valid_px)
+                        dpx = std::hypot(rune_data.current_x - prev_px, rune_data.current_y - prev_py);
+
+                    if (switched)
+                    {
+                        ++j_switches;
+                        j_max_sw = std::max(j_max_sw, mag);
+                        LOG(INFO) << std::fixed << std::setprecision(2)
+                                  << "[JUMP][SWITCH] seq=" << prev_seq << "->" << result.target_switch_seq
+                                  << " dt=" << dt_ms << "ms"
+                                  << " dy=" << dy << " deg dp=" << dp << " deg"
+                                  << " dpx=" << dpx << "px";
+                    }
+                    else
+                    {
+                        j_sum_dy += dy; j_max_dy = std::max(j_max_dy, dy);
+                        j_sum_dp += dp; j_max_dp = std::max(j_max_dp, dp);
+                        ++j_pairs;
+                        if (valid_px)
+                        {
+                            j_sum_px += dpx;
+                            j_max_px = std::max(j_max_px, dpx);
+                            ++j_px_pairs;
+                        }
+                        if (dy > kUnexpectedJumpDeg || dp > kUnexpectedJumpDeg)
+                        {
+                            ++j_unexpected;
+                            LOG_EVERY_N(WARNING, 5) << std::fixed << std::setprecision(2)
+                                << "[JUMP][ALERT] unexpected jump! seq=" << result.target_switch_seq
+                                << " dt=" << dt_ms << "ms"
+                                << " dy=" << dy << "deg(" << prev_yaw << "->" << result.yaw << ")"
+                                << " dp=" << dp << "deg(" << prev_pitch << "->" << result.pitch << ")"
+                                << " dpx=" << dpx << "px";
+                        }
+                    }
+                }
+                prev_found = true;
+                prev_yaw = result.yaw;
+                prev_pitch = result.pitch;
+                prev_seq = result.target_switch_seq;
+                prev_t = j_now;
+                prev_has_px = cur_has_px;
+                prev_px = rune_data.current_x;
+                prev_py = rune_data.current_y;
+            }
+            else
+            {
+                if (prev_found) ++j_drops;
+                prev_found = false;
+                prev_has_px = false;
+            }
+
+            const double j_win_s = std::chrono::duration<double>(j_now - jump_win_start).count();
+            if (j_win_s >= 1.0)
+            {
+                const double avg_dy = j_pairs > 0 ? j_sum_dy / j_pairs : 0.0;
+                const double avg_dp = j_pairs > 0 ? j_sum_dp / j_pairs : 0.0;
+                const double avg_px = j_px_pairs > 0 ? j_sum_px / j_px_pairs : 0.0;
+                LOG(INFO) << std::fixed << std::setprecision(3)
+                          << "[JUMP] found=" << j_found
+                          << " drops=" << j_drops
+                          << " switches=" << j_switches << "(max=" << j_max_sw << "deg)"
+                          << " unexpected(>" << kUnexpectedJumpDeg << "deg)=" << j_unexpected
+                          << " dyaw(avg/max)=" << avg_dy << "/" << j_max_dy << "deg"
+                          << " dpitch(avg/max)=" << avg_dp << "/" << j_max_dp << "deg"
+                          << " dpx(avg/max)=" << std::setprecision(1) << avg_px << "/" << j_max_px << "px";
+                jump_win_start = j_now;
+                j_found = j_drops = j_switches = j_unexpected = j_pairs = j_px_pairs = 0;
+                j_sum_dy = j_max_dy = j_sum_dp = j_max_dp = j_max_sw = j_sum_px = j_max_px = 0.0;
+            }
+        }
+        // 实时跟踪误差统计（目标角度 vs 当前电控云台角度，统一换算到电控 0x203 约定）
+        {
+            static auto err_win_start = Clock::now();
+            static std::size_t e_cnt = 0;
+            static double e_sum_ay = 0.0, e_sum_ap = 0.0, e_sum_ar = 0.0;
+            static double e_sum_y2 = 0.0, e_sum_p2 = 0.0, e_sum_r2 = 0.0;
+            static double e_max_y = 0.0, e_max_p = 0.0, e_max_r = 0.0;
+
+            const auto e_now = Clock::now();
+            if (result.is_find_buff && m_latest_ecs &&
+                std::isfinite(result.yaw) && std::isfinite(result.pitch))
+            {
+                const double tgt_yaw_ecs = -result.yaw;
+                const double ey = wrap_180(tgt_yaw_ecs - m_latest_ecs->yaw);
+                const double ep = result.pitch - m_latest_ecs->pitch;
+                const double er = std::hypot(ey, ep);
+                e_sum_ay += std::abs(ey);
+                e_sum_ap += std::abs(ep);
+                e_sum_ar += er;
+                e_sum_y2 += ey * ey;
+                e_sum_p2 += ep * ep;
+                e_sum_r2 += er * er;
+                e_max_y = std::max(e_max_y, std::abs(ey));
+                e_max_p = std::max(e_max_p, std::abs(ep));
+                e_max_r = std::max(e_max_r, er);
+                ++e_cnt;
+            }
+            if (std::chrono::duration<double>(e_now - err_win_start).count() >= 1.0 && e_cnt > 0)
+            {
+                const double n = static_cast<double>(e_cnt);
+                LOG(INFO) << std::fixed << std::setprecision(2)
+                          << "[TRK_ERR] n=" << e_cnt
+                          << " yaw(mae/rms/max)=" << (e_sum_ay / n) << "/"
+                          << std::sqrt(e_sum_y2 / n) << "/" << e_max_y << "deg"
+                          << " pitch(mae/rms/max)=" << (e_sum_ap / n) << "/"
+                          << std::sqrt(e_sum_p2 / n) << "/" << e_max_p << "deg"
+                          << " total(mae/rms/max)=" << (e_sum_ar / n) << "/"
+                          << std::sqrt(e_sum_r2 / n) << "/" << e_max_r << "deg";
+                err_win_start = e_now;
+                e_cnt = 0;
+                e_sum_ay = e_sum_ap = e_sum_ar = 0.0;
+                e_sum_y2 = e_sum_p2 = e_sum_r2 = 0.0;
+                e_max_y = e_max_p = e_max_r = 0.0;
+            }
+        }
         ControlPlane::instance().publish_fire(
             result.is_find_buff, algorithm_ready, result.is_enable_fire,
             result.yaw, result.pitch,
@@ -204,6 +366,7 @@ void RunePlannerControl::process(const app::Context &context)
         result.is_enable_fire = false;
         ControlPlane::instance().publish_fire(false, false, false, 0.0, 0.0);
     }
+    const auto t3 = Clock::now();
 
     if (m_csv_log.is_open())
     {
@@ -225,9 +388,39 @@ void RunePlannerControl::process(const app::Context &context)
                   << ',' << csv_data_age << ',' << csv_cooldown << '\n';
         m_csv_log.flush();
     }
+    const auto t4 = Clock::now();
 
     publish_status(result);
     m_output->push(std::move(result));
+    const auto t5 = Clock::now();
+
+    const double wecs_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double wtrk_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    const double data_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    const double csv_ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
+    const double tot_ms = std::chrono::duration<double, std::milli>(t5 - t2).count();
+    sum_wecs += wecs_ms; max_wecs = std::max(max_wecs, wecs_ms);
+    sum_wtrk += wtrk_ms; max_wtrk = std::max(max_wtrk, wtrk_ms);
+    sum_data += data_ms; max_data = std::max(max_data, data_ms);
+    sum_csv += csv_ms; max_csv = std::max(max_csv, csv_ms);
+    sum_tot += tot_ms; max_tot = std::max(max_tot, tot_ms);
+    ++count;
+
+    const double win_s = std::chrono::duration<double>(t5 - win_start).count();
+    if (win_s >= 1.0 && count > 0)
+    {
+        LOG(INFO) << std::fixed << std::setprecision(2)
+                  << "[PROF][Planner] fps=" << (static_cast<double>(count) / win_s)
+                  << " wait_ecs=" << (sum_wecs / count) << "/" << max_wecs << "ms"
+                  << " wait_trk=" << (sum_wtrk / count) << "/" << max_wtrk << "ms"
+                  << " rune_data=" << (sum_data / count) << "/" << max_data << "ms"
+                  << " csv=" << (sum_csv / count) << "/" << max_csv << "ms"
+                  << " work=" << (sum_tot / count) << "/" << max_tot << "ms";
+        win_start = t5;
+        sum_wecs = sum_wtrk = sum_data = sum_csv = sum_tot = 0.0;
+        max_wecs = max_wtrk = max_data = max_csv = max_tot = 0.0;
+        count = 0;
+    }
 }
 
 } // namespace app_plugin

@@ -39,6 +39,8 @@ private:
         int lit_streak = 0;
         int unlit_streak = 0;
         double last_lit_t = -1e9;
+        double first_lit_t = -1e9;
+        double first_act_t = -1e9;
         double in_flight_until_t = -1e9;
         double last_conf = 0.0;
     };
@@ -57,6 +59,9 @@ private:
     int m_locked_slot = -1;
     double m_last_switch_t = -1e9;
     double m_last_wheel_t = -1e9;
+    bool m_has_locked_obs = false;
+    double m_last_locked_theta = 0.0;
+    double m_last_locked_t = -1e9;
 
     // 初始观察期（默认 10s，来自 power_rune.json: vapf_initial_observe_time_s）
     bool m_has_obs_start = false;

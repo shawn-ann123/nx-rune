@@ -25,7 +25,7 @@ public:
     ~Impl() { close(); }
 
     bool open(int device_index, int width, int height, double fps,
-              double exposure_ms, double gain)
+              double exposure_ms, double gain, bool flip_180)
     {
         close();
 
@@ -77,6 +77,24 @@ public:
         if (result != MV_OK)
             LOG(WARNING) << "[HikRobotCamera] failed to set " << fps << " FPS, code=0x"
                          << std::hex << result;
+
+        m_hw_flip_enabled = false;
+        if (flip_180)
+        {
+            const int rx = MV_CC_SetBoolValue(m_handle, "ReverseX", true);
+            const int ry = MV_CC_SetBoolValue(m_handle, "ReverseY", true);
+            if (rx == MV_OK && ry == MV_OK)
+            {
+                m_hw_flip_enabled = true;
+                LOG(INFO) << "[HikRobotCamera] hardware flip_180 enabled (ReverseX+ReverseY)";
+            }
+            else
+            {
+                LOG(WARNING) << "[HikRobotCamera] hardware ReverseX/ReverseY failed (rx=0x"
+                             << std::hex << rx << ", ry=0x" << ry
+                             << "); falling back to CPU cv::flip" << std::dec;
+            }
+        }
 
         detect_timestamp_frequency();
         result = MV_CC_StartGrabbing(m_handle);
@@ -131,6 +149,7 @@ public:
     }
 
     [[nodiscard]] bool is_open() const { return m_handle != nullptr; }
+    [[nodiscard]] bool hw_flip_enabled() const { return m_hw_flip_enabled; }
 
 private:
     bool fail(const char *operation, int result) const
@@ -191,12 +210,23 @@ private:
 
     void capture_loop()
     {
+        using Clock = std::chrono::steady_clock;
+        auto window_start = Clock::now();
+        auto prev_frame_t = Clock::time_point{};
+        double sum_interval = 0.0, max_interval = 0.0;
+        double sum_grab = 0.0, max_grab = 0.0;
+        double sum_cvt = 0.0, max_cvt = 0.0;
+        double sum_free = 0.0;
+        int frames = 0;
+
         while (m_running.load(std::memory_order_acquire))
         {
+            const auto t0 = Clock::now();
             MV_FRAME_OUT frame{};
             const int result = MV_CC_GetImageBuffer(m_handle, &frame, 100);
             if (result != MV_OK)
                 continue;
+            const auto t1 = Clock::now();
 
             cv::Mat converted;
             const int width = static_cast<int>(frame.stFrameInfo.nWidth);
@@ -211,6 +241,7 @@ private:
                 cv::cvtColor(cv::Mat(height, width, CV_8UC1, frame.pBufAddr),
                              converted, cv::COLOR_BayerRG2RGB);
             }
+            const auto t2 = Clock::now();
 
             const std::uint64_t ticks =
                 (static_cast<std::uint64_t>(frame.stFrameInfo.nDevTimeStampHigh) << 32U) |
@@ -232,7 +263,46 @@ private:
                 m_has_new_frame = true;
             }
             m_frame_ready.notify_one();
+            const auto t3 = Clock::now();
             MV_CC_FreeImageBuffer(m_handle, &frame);
+            const auto t4 = Clock::now();
+
+            if (prev_frame_t.time_since_epoch().count() != 0)
+            {
+                const double interval_ms = std::chrono::duration<double, std::milli>(t1 - prev_frame_t).count();
+                sum_interval += interval_ms;
+                max_interval = std::max(max_interval, interval_ms);
+            }
+            prev_frame_t = t1;
+            const double grab_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const double cvt_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            const double free_ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
+            sum_grab += grab_ms;
+            max_grab = std::max(max_grab, grab_ms);
+            sum_cvt += cvt_ms;
+            max_cvt = std::max(max_cvt, cvt_ms);
+            sum_free += free_ms;
+            ++frames;
+
+            const double win_s = std::chrono::duration<double>(t4 - window_start).count();
+            if (win_s >= 1.0 && frames > 0)
+            {
+                const double raw_fps = static_cast<double>(frames) / win_s;
+                const double avg_int = frames > 1 ? sum_interval / (frames - 1) : 0.0;
+                LOG(INFO) << std::fixed << std::setprecision(2)
+                          << "[PROF][HikCap] raw_fps=" << raw_fps
+                          << " frames=" << frames
+                          << " interval=" << avg_int << "/" << max_interval << "ms"
+                          << " grab=" << (sum_grab / frames) << "/" << max_grab << "ms"
+                          << " cvt=" << (sum_cvt / frames) << "/" << max_cvt << "ms"
+                          << " free=" << (sum_free / frames) << "ms";
+                window_start = t4;
+                sum_interval = max_interval = 0.0;
+                sum_grab = max_grab = 0.0;
+                sum_cvt = max_cvt = 0.0;
+                sum_free = 0.0;
+                frames = 0;
+            }
         }
     }
 
@@ -247,8 +317,9 @@ private:
     double m_tick_frequency_hz = 100000000.0;
     timetool::Timestamp::duration m_timestamp_offset{};
     bool m_timestamp_offset_initialized = false;
+    bool m_hw_flip_enabled = false;
 #else
-    bool open(int, int, int, double, double, double)
+    bool open(int, int, int, double, double, double, bool)
     {
         LOG(ERROR) << "[HikRobotCamera] this build has no HikRobot MVS SDK; install MVS under "
                       "/opt/MVS and rebuild, or select backend=v4l2/gstreamer";
@@ -257,6 +328,7 @@ private:
     bool read(cv::Mat &, timetool::Timestamp &, std::chrono::milliseconds) { return false; }
     void close() {}
     [[nodiscard]] bool is_open() const { return false; }
+    [[nodiscard]] bool hw_flip_enabled() const { return false; }
 #endif
 };
 
@@ -273,10 +345,12 @@ bool HikRobotCamera::sdk_available()
 }
 
 bool HikRobotCamera::open(int device_index, int width, int height, double fps,
-                          double exposure_ms, double gain)
+                          double exposure_ms, double gain, bool flip_180)
 {
-    return m_impl->open(device_index, width, height, fps, exposure_ms, gain);
+    return m_impl->open(device_index, width, height, fps, exposure_ms, gain, flip_180);
 }
+
+bool HikRobotCamera::hw_flip_enabled() const { return m_impl->hw_flip_enabled(); }
 
 bool HikRobotCamera::read(cv::Mat &image, timetool::Timestamp &timestamp,
                           std::chrono::milliseconds timeout)

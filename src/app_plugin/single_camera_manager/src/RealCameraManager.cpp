@@ -1,6 +1,7 @@
 #include "RealCameraManager.hpp"
 
 #include <algorithm>
+#include <iomanip>
 #include <stdexcept>
 #include <thread>
 
@@ -57,7 +58,7 @@ bool RealCameraManager::open_camera()
     {
         if (m_hikrobot_camera.is_open()) return true;
         return m_hikrobot_camera.open(
-            m_device_index, m_width, m_height, m_fps, m_exposure, m_gain);
+            m_device_index, m_width, m_height, m_fps, m_exposure, m_gain, m_flip_180);
     }
     const int backend = m_backend == "gstreamer" ? cv::CAP_GSTREAMER
                       : m_backend == "any" ? cv::CAP_ANY : cv::CAP_V4L2;
@@ -102,7 +103,7 @@ bool RealCameraManager::capture(cv::Mat &image, timetool::Timestamp &timestamp)
             m_hikrobot_camera.close();
             return false;
         }
-        if (m_flip_180) cv::flip(image, image, -1);
+        if (m_flip_180 && !m_hikrobot_camera.hw_flip_enabled()) cv::flip(image, image, -1);
         return true;
     }
     if (!m_capture.isOpened() && !open_camera()) return false;
@@ -131,16 +132,65 @@ bool RealCameraManager::capture(cv::Mat &image, timetool::Timestamp &timestamp)
 
 void RealCameraManager::process(const app::Context &context)
 {
+    using Clock = std::chrono::steady_clock;
+    static auto win_start = Clock::now();
+    static auto prev_iter_end = Clock::time_point{};
+    static double sum_read = 0.0, sum_flip = 0.0, sum_wait_ecs = 0.0, sum_total = 0.0, sum_gap = 0.0;
+    static double max_read = 0.0, max_flip = 0.0, max_wait_ecs = 0.0, max_total = 0.0, max_gap = 0.0;
+    static int count = 0;
+
+    const auto t0 = Clock::now();
+    if (prev_iter_end.time_since_epoch().count() != 0)
+    {
+        const double gap_ms = std::chrono::duration<double, std::milli>(t0 - prev_iter_end).count();
+        sum_gap += gap_ms;
+        max_gap = std::max(max_gap, gap_ms);
+    }
+
     if (!m_config_loaded) load_config();
     initialize_endpoints(context);
     cv::Mat image;
     timetool::Timestamp timestamp;
-    if (!capture(image, timestamp))
+    bool got_frame = false;
+    double read_ms = 0.0;
+    double flip_ms = 0.0;
+    if (m_backend == "hikrobot")
     {
-        std::this_thread::sleep_for(m_reconnect_delay);
-        return;
+        if (!m_hikrobot_camera.is_open() && !open_camera())
+        {
+            std::this_thread::sleep_for(m_reconnect_delay);
+            return;
+        }
+        const auto tr0 = Clock::now();
+        got_frame = m_hikrobot_camera.read(image, timestamp, m_capture_timeout);
+        const auto tr1 = Clock::now();
+        read_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+        if (!got_frame)
+        {
+            LOG_EVERY_N(ERROR, 10) << "[CameraManager] HikRobot frame timeout; reconnecting";
+            m_hikrobot_camera.close();
+            std::this_thread::sleep_for(m_reconnect_delay);
+            return;
+        }
+        if (m_flip_180 && !m_hikrobot_camera.hw_flip_enabled())
+        {
+            cv::flip(image, image, -1);
+            flip_ms = std::chrono::duration<double, std::milli>(Clock::now() - tr1).count();
+        }
     }
-    const auto metric_now = std::chrono::steady_clock::now();
+    else
+    {
+        const auto tr0 = Clock::now();
+        got_frame = capture(image, timestamp);
+        read_ms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+        if (!got_frame)
+        {
+            std::this_thread::sleep_for(m_reconnect_delay);
+            return;
+        }
+    }
+
+    const auto metric_now = Clock::now();
     if (m_last_metric_frame.time_since_epoch().count() != 0)
     {
         const double seconds = std::chrono::duration<double>(metric_now - m_last_metric_frame).count();
@@ -154,9 +204,40 @@ void RealCameraManager::process(const app::Context &context)
     m_last_metric_frame = metric_now;
     const double latency_ms = std::max(0.0, timetool::minus_ms(timetool::now(), timestamp));
     ControlPlane::instance().publish_camera(m_smoothed_fps, latency_ms, image.cols, image.rows);
+
+    const auto te0 = Clock::now();
     const std::shared_ptr<const ECSData> ecs = m_ecs_input->wait_next();
+    const auto te1 = Clock::now();
+    const double wait_ecs_ms = std::chrono::duration<double, std::milli>(te1 - te0).count();
+
     InputFrame frame{*ecs, timestamp, std::move(image)};
     m_output->push(std::move(frame));
+    const auto t_end = Clock::now();
+    const double total_ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
+    prev_iter_end = t_end;
+
+    sum_read += read_ms; max_read = std::max(max_read, read_ms);
+    sum_flip += flip_ms; max_flip = std::max(max_flip, flip_ms);
+    sum_wait_ecs += wait_ecs_ms; max_wait_ecs = std::max(max_wait_ecs, wait_ecs_ms);
+    sum_total += total_ms; max_total = std::max(max_total, total_ms);
+    ++count;
+
+    const double win_s = std::chrono::duration<double>(t_end - win_start).count();
+    if (win_s >= 1.0 && count > 0)
+    {
+        LOG(INFO) << std::fixed << std::setprecision(2)
+                  << "[PROF][CamMgr] loop_fps=" << (static_cast<double>(count) / win_s)
+                  << " smoothed_fps=" << m_smoothed_fps
+                  << " read=" << (sum_read / count) << "/" << max_read << "ms"
+                  << " flip=" << (sum_flip / count) << "/" << max_flip << "ms"
+                  << " wait_ecs=" << (sum_wait_ecs / count) << "/" << max_wait_ecs << "ms"
+                  << " total=" << (sum_total / count) << "/" << max_total << "ms"
+                  << " downstream_gap=" << (sum_gap / count) << "/" << max_gap << "ms";
+        win_start = t_end;
+        sum_read = sum_flip = sum_wait_ecs = sum_total = sum_gap = 0.0;
+        max_read = max_flip = max_wait_ecs = max_total = max_gap = 0.0;
+        count = 0;
+    }
 }
 } // namespace app_plugin
 

@@ -50,6 +50,7 @@ struct PhasePrediction {
   double delta_theta_rad = 0.0;     ///< Predicted angular travel from t_now to t_now + lead_s
   double sigma_theta_rad = 0.35;    ///< Calibrated 1-sigma predictive angular uncertainty (rad)
   double est_a = 0.9125;            ///< Fitted Large-Rune amplitude a (0 for Small)
+  double est_b = 1.1775;            ///< Fitted Large-Rune mean angular speed b (2.090 - a rule prior)
   double est_w = 1.942;             ///< Fitted Large-Rune angular frequency w (0 for Small)
   double est_phi = 0.0;             ///< Fitted Large-Rune phase phi
   int direction = 1;                ///< +1 CCW, -1 CW in rune-plane basis
@@ -110,6 +111,10 @@ class VAPFRunePhasePredictor {
     ts_.clear();
     thetas_.clear();
     weights_.clear();
+    has_last_p_ = false;
+    last_t0_ = 0.0;
+    last_sign_ = 1.0;
+    last_p_.setZero();
   }
 
   int sampleCount() const { return static_cast<int>(ts_.size()); }
@@ -160,7 +165,27 @@ class VAPFRunePhasePredictor {
     }
     const double th = unwrapMod72(raw_theta_rad, ref);
 
-    // Keep sliding window up to 400 samples (~10s @ 40Hz or 4s @ 100Hz)
+    // Rate-limit historical window samples to ~40 Hz so 400 samples always span ~10 seconds
+    // (~3 full big-rune sine periods) regardless of camera framerate (e.g., 174 fps).
+    constexpr double kMinSampleIntervalS = 0.025;
+    if (ts_.size() >= 6 && (t_sec - ts_.back()) < kMinSampleIntervalS) {
+      // Blend into the latest slot to keep it fresh without shortening the time horizon.
+      const double th = unwrapMod72(raw_theta_rad, thetas_.back());
+      const double w_tot = weights_.back() + w_obs;
+      thetas_.back() = (weights_.back() * thetas_.back() + w_obs * th) / w_tot;
+      ts_.back() = (weights_.back() * ts_.back() + w_obs * t_sec) / w_tot;
+      weights_.back() = std::min(w_tot, w_obs * 8.0);
+      return;
+    }
+
+    // Keep sliding window up to 400 samples and at most 12.0s span (~3.5-4.5 sine periods)
+    // so stale history or blade-transition gaps don't stretch the window to 25s+.
+    constexpr double kMaxWindowSpanS = 12.0;
+    while (ts_.size() > 6 && (t_sec - ts_.front()) > kMaxWindowSpanS) {
+      ts_.erase(ts_.begin());
+      thetas_.erase(thetas_.begin());
+      weights_.erase(weights_.begin());
+    }
     if (ts_.size() >= 400) {
       ts_.erase(ts_.begin());
       thetas_.erase(thetas_.begin());
@@ -242,59 +267,94 @@ class VAPFRunePhasePredictor {
     }
     const Eigen::VectorXd sq_w = w_eff.array().sqrt();
 
-    // 1) Global 16-phase grid search at nominal RM rule (a0=0.9125, w0=1.942) -> ZERO local minima!
-    constexpr double a0 = 0.9125;
-    constexpr double w0 = 1.942;
-    double best_phi = 0.0, best_c0 = y(0), best_err = std::numeric_limits<double>::max();
-    const double w_sum = w_eff.sum();
-    for (int g = 0; g < 16; ++g) {
-      const double phi = -kPi + (2.0 * kPi * g) / 16.0;
-      const Eigen::VectorXd ft = (2.090 - a0) * t_arr.array() - (a0 / w0) * (w0 * t_arr.array() + phi).cos();
-      const double c0_cand = (w_eff.array() * (y - ft).array()).sum() / w_sum;
-      const double e = (w_eff.array() * (y.array() - c0_cand - ft.array()).square()).sum();
-      if (e < best_err) {
-        best_err = e;
-        best_phi = phi;
-        best_c0 = c0_cand;
+    // 1) Global frequency sweep using exact closed-form linear projection in (c0, A, B)
+    //    on the detrended residual y_det(t) = y(t) - b0*t ≈ c0 + A*cos(w*t) + B*sin(w*t).
+    //    This finds the true global basin even when w deviates far from the nominal RM rule
+    //    (e.g., w ≈ 2.43 vs nominal 1.942).
+    const double b0 = std::clamp(sign * beta_lin(1), 0.30, 2.50);
+    const Eigen::VectorXd y_det = y.array() - b0 * t_arr.array();
+    constexpr std::array<double, 9> kWGrid = {1.50, 1.65, 1.80, 1.942, 2.10, 2.25, 2.40, 2.55, 2.70};
+    using Vec5d = Eigen::Matrix<double, 5, 1>;
+    using Mat5d = Eigen::Matrix<double, 5, 5>;
+
+    Vec5d p_grid;
+    p_grid << y_det(0), 0.9125, 1.942, 0.0, b0;
+    double best_grid_err = std::numeric_limits<double>::max();
+    for (const double w_cand : kWGrid) {
+      Eigen::Matrix3d H3 = Eigen::Matrix3d::Zero();
+      Eigen::Vector3d g3 = Eigen::Vector3d::Zero();
+      for (int i = 0; i < n; ++i) {
+        const double wi = w_eff(i);
+        const double arg = w_cand * t_arr(i);
+        const double ca = std::cos(arg);
+        const double sa = std::sin(arg);
+        const Eigen::Vector3d phi_vec(1.0, ca, sa);
+        H3.noalias() += wi * (phi_vec * phi_vec.transpose());
+        g3.noalias() += (wi * y_det(i)) * phi_vec;
+      }
+      H3.diagonal().array() += 1e-6;
+      const Eigen::Vector3d coef = H3.ldlt().solve(g3);
+      if (!coef.allFinite()) continue;
+
+      double err = 0.0;
+      for (int i = 0; i < n; ++i) {
+        const double arg = w_cand * t_arr(i);
+        const double r_i = y_det(i) - (coef(0) + coef(1) * std::cos(arg) + coef(2) * std::sin(arg));
+        err += w_eff(i) * r_i * r_i;
+      }
+      if (err < best_grid_err) {
+        best_grid_err = err;
+        const double amp = std::hypot(coef(1), coef(2));
+        const double a_cand = std::clamp(w_cand * amp, 0.40, 1.40);
+        const double phi_cand = std::atan2(coef(2), -coef(1));
+        p_grid << coef(0), a_cand, w_cand, phi_cand, b0;
       }
     }
 
-    // 2) Pure-Eigen MAP Levenberg-Marquardt on exact RM rule manifold:
-    //      y(t) = c0 + (2.090 - a)*t - (a/w)*cos(w*t + phi)
-    //    with Bayesian Gaussian prior: a ~ N(0.9125, 0.08^2), w ~ N(1.942, 0.035^2)
-    Eigen::Vector4d p(best_c0, a0, w0, best_phi);
-    auto clampParams = [](Eigen::Vector4d& pv) {
-      pv(1) = std::clamp(pv(1), 0.780, 1.045);
-      pv(2) = std::clamp(pv(2), 1.884, 2.000);
+    // 2) Pure-Eigen 5-parameter MAP Levenberg-Marquardt:
+    //      y(t) = c0 + b*t - (a/w)*cos(w*t + phi)
+    //    Decoupling mean speed b from a prevents accumulated phase drift when the physical
+    //    rune deviates from the nominal RM rule (b = 2.090 - a). Wider soft priors avoid
+    //    pulling the fit into a wrong basin when true w is far from 1.942.
+    auto clampParams = [](Vec5d& pv) {
+      pv(1) = std::clamp(pv(1), 0.40, 1.40);
+      pv(2) = std::clamp(pv(2), 1.40, 2.80);
       pv(3) = std::remainder(pv(3), 2.0 * kPi);
+      pv(4) = std::clamp(pv(4), 0.30, 2.50);
     };
 
-    auto evalMap = [&](const Eigen::Vector4d& pv, Eigen::VectorXd& r_out, Eigen::MatrixXd* J_out) {
-      const double c0 = pv(0), a = pv(1), w = pv(2), phi = pv(3);
-      r_out.resize(n + 2);
-      if (J_out) J_out->resize(n + 2, 4);
+    auto evalMap = [&](const Vec5d& pv, Eigen::VectorXd& r_out, Eigen::MatrixXd* J_out) {
+      const double c0 = pv(0), a = pv(1), w = pv(2), phi = pv(3), b = pv(4);
+      r_out.resize(n + 3);
+      if (J_out) J_out->resize(n + 3, 5);
       for (int i = 0; i < n; ++i) {
         const double ti = t_arr(i);
         const double arg = w * ti + phi;
         const double ca = std::cos(arg);
         const double sa = std::sin(arg);
-        const double pred = c0 + (2.090 - a) * ti - (a / w) * ca;
+        const double pred = c0 + b * ti - (a / w) * ca;
         const double sw = sq_w(i);
         r_out(i) = sw * (pred - y(i));
         if (J_out) {
           (*J_out)(i, 0) = sw;
-          (*J_out)(i, 1) = sw * (-ti - ca / w);
+          (*J_out)(i, 1) = sw * (-ca / w);
           (*J_out)(i, 2) = sw * ((a / (w * w)) * ca + (a / w) * ti * sa);
           (*J_out)(i, 3) = sw * ((a / w) * sa);
+          (*J_out)(i, 4) = sw * ti;
         }
       }
-      r_out(n)     = (a - 0.9125) / 0.080;
-      r_out(n + 1) = (w - 1.942)  / 0.035;
+      // Soft Gaussian priors centered on RM rule manifold (widened so off-nominal w/a stay accurate)
+      r_out(n)     = (a - 0.9125) / 0.25;
+      r_out(n + 1) = (w - 1.942) / 0.40;
+      r_out(n + 2) = (b - (2.090 - a)) / 0.50;
       if (J_out) {
         J_out->row(n).setZero();
-        (*J_out)(n, 1) = 1.0 / 0.080;
+        (*J_out)(n, 1) = 1.0 / 0.25;
         J_out->row(n + 1).setZero();
-        (*J_out)(n + 1, 2) = 1.0 / 0.035;
+        (*J_out)(n + 1, 2) = 1.0 / 0.40;
+        J_out->row(n + 2).setZero();
+        (*J_out)(n + 2, 1) = 1.0 / 0.50;
+        (*J_out)(n + 2, 4) = 1.0 / 0.50;
       }
     };
 
@@ -307,66 +367,104 @@ class VAPFRunePhasePredictor {
       return s;
     };
 
-    Eigen::VectorXd r, r_try;
-    Eigen::MatrixXd J;
-    evalMap(p, r, &J);
-    double cost = huberCost(r);
-    double lambda = 1e-2;
-    Eigen::Matrix4d H_last = Eigen::Matrix4d::Identity();
+    auto runLm = [&](Vec5d pv, Eigen::VectorXd& r_best, Mat5d& H_best, double& cost_best) {
+      clampParams(pv);
+      Eigen::VectorXd r_cur, r_try;
+      Eigen::MatrixXd J_cur;
+      evalMap(pv, r_cur, &J_cur);
+      double cost_cur = huberCost(r_cur);
+      double lambda = 1e-2;
+      Mat5d H_cur = Mat5d::Identity();
 
-    for (int iter = 0; iter < 20; ++iter) {
-      Eigen::VectorXd wh(n + 2);
-      for (int i = 0; i < n + 2; ++i) {
-        const double a = std::abs(r(i));
-        wh(i) = (a <= 2.0) ? 1.0 : (2.0 / a);
+      for (int iter = 0; iter < 20; ++iter) {
+        Eigen::VectorXd wh(n + 3);
+        for (int i = 0; i < n + 3; ++i) {
+          const double a = std::abs(r_cur(i));
+          wh(i) = (a <= 2.0) ? 1.0 : (2.0 / a);
+        }
+        const Mat5d H = J_cur.transpose() * wh.asDiagonal() * J_cur;
+        const Vec5d g = J_cur.transpose() * (wh.array() * r_cur.array()).matrix();
+        H_cur = H;
+
+        Mat5d H_lm = H;
+        H_lm.diagonal() += lambda * (H.diagonal().array().max(1e-3)).matrix();
+        const Vec5d dp = H_lm.ldlt().solve(-g);
+        if (!dp.allFinite()) break;
+
+        Vec5d p_try = pv + dp;
+        clampParams(p_try);
+        evalMap(p_try, r_try, nullptr);
+        const double cost_try = huberCost(r_try);
+        if (cost_try < cost_cur) {
+          pv = p_try;
+          cost_cur = cost_try;
+          evalMap(pv, r_cur, &J_cur);
+          lambda = std::max(1e-5, lambda * 0.4);
+          if (dp.norm() < 1e-6) break;
+        } else {
+          lambda = std::min(1e4, lambda * 4.0);
+        }
       }
-      const Eigen::Matrix4d H = J.transpose() * wh.asDiagonal() * J;
-      const Eigen::Vector4d g = J.transpose() * (wh.array() * r.array()).matrix();
-      H_last = H;
+      r_best = r_cur;
+      H_best = H_cur;
+      cost_best = cost_cur;
+      return pv;
+    };
 
-      Eigen::Matrix4d H_lm = H;
-      H_lm.diagonal() += lambda * (H.diagonal().array().max(1e-3)).matrix();
-      const Eigen::Vector4d dp = H_lm.ldlt().solve(-g);
-      if (!dp.allFinite()) break;
+    Eigen::VectorXd r;
+    Mat5d H_last = Mat5d::Identity();
+    double cost = std::numeric_limits<double>::max();
+    Vec5d p = runLm(p_grid, r, H_last, cost);
 
-      Eigen::Vector4d p_try = p + dp;
-      clampParams(p_try);
-      evalMap(p_try, r_try, nullptr);
-      const double cost_try = huberCost(r_try);
-      if (cost_try < cost) {
-        p = p_try;
-        cost = cost_try;
-        evalMap(p, r, &J);
-        lambda = std::max(1e-5, lambda * 0.4);
-        if (dp.norm() < 1e-6) break;
-      } else {
-        lambda = std::min(1e4, lambda * 4.0);
+    // Also try warm-starting from the previous converged fit (shifted to current t0)
+    // and keep whichever seed yields the lower Huber cost.
+    if (has_last_p_ && last_sign_ == sign) {
+      const double dt0 = t0 - last_t0_;
+      Vec5d p_warm = last_p_;
+      p_warm(0) += p_warm(4) * dt0;
+      p_warm(3) = std::remainder(p_warm(3) + p_warm(2) * dt0, 2.0 * kPi);
+      Eigen::VectorXd r_warm;
+      Mat5d H_warm = Mat5d::Identity();
+      double cost_warm = std::numeric_limits<double>::max();
+      p_warm = runLm(p_warm, r_warm, H_warm, cost_warm);
+      if (cost_warm < cost) {
+        p = p_warm;
+        r = r_warm;
+        H_last = H_warm;
+        cost = cost_warm;
       }
     }
 
-    const double c0_f = p(0), a_f = p(1), w_f = p(2), phi_f = p(3);
-    const double y_now = c0_f + (2.090 - a_f) * t_cur - (a_f / w_f) * std::cos(w_f * t_cur + phi_f);
-    const double y_hit = c0_f + (2.090 - a_f) * t_eval - (a_f / w_f) * std::cos(w_f * t_eval + phi_f);
+    has_last_p_ = true;
+    last_t0_ = t0;
+    last_sign_ = sign;
+    last_p_ = p;
+
+    const double c0_f = p(0), a_f = p(1), w_f = p(2), phi_f = p(3), b_f = p(4);
+    const double y_now = c0_f + b_f * t_cur - (a_f / w_f) * std::cos(w_f * t_cur + phi_f);
+    const double y_hit = c0_f + b_f * t_eval - (a_f / w_f) * std::cos(w_f * t_eval + phi_f);
 
     // Calibrated MAP posterior predictive variance at t_eval
     double chi2_sum = 0.0;
     for (int i = 0; i < n; ++i) chi2_sum += r(i) * r(i);
-    const double chi2_red = std::max(1.0, chi2_sum / std::max(1, n - 4));
-    const Eigen::Matrix4d Cov_p = (H_last + 1e-5 * Eigen::Matrix4d::Identity()).inverse() * chi2_red;
+    const double chi2_red = std::max(1.0, chi2_sum / std::max(1, n - 5));
+    const Mat5d Cov_p = (H_last + 1e-5 * Mat5d::Identity()).inverse() * chi2_red;
 
     const double arg_e = w_f * t_eval + phi_f;
     const double ce = std::cos(arg_e), se = std::sin(arg_e);
-    Eigen::Vector4d g_eval(
-        1.0,
-        -t_eval - ce / w_f,
-        (a_f / (w_f * w_f)) * ce + (a_f / w_f) * t_eval * se,
-        (a_f / w_f) * se);
+    Vec5d g_eval;
+    g_eval << 1.0,
+              -ce / w_f,
+              (a_f / (w_f * w_f)) * ce + (a_f / w_f) * t_eval * se,
+              (a_f / w_f) * se,
+              t_eval;
     const double var_pred = std::max(g_eval.dot(Cov_p * g_eval), 1e-6) + 0.008 * 0.008;
 
     res.theta_now_smooth = sign * y_now;
     res.delta_theta_rad = sign * (y_hit - y_now);
     res.sigma_theta_rad = std::sqrt(var_pred);
     res.est_a = a_f;
+    res.est_b = b_f;
     res.est_w = w_f;
     res.est_phi = phi_f;
     return res;
@@ -377,6 +475,10 @@ class VAPFRunePhasePredictor {
   std::vector<double> ts_;
   std::vector<double> thetas_;
   std::vector<double> weights_;
+  mutable bool has_last_p_ = false;
+  mutable double last_t0_ = 0.0;
+  mutable double last_sign_ = 1.0;
+  mutable Eigen::Matrix<double, 5, 1> last_p_ = Eigen::Matrix<double, 5, 1>::Zero();
 };
 
 /**
